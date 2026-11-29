@@ -105,9 +105,11 @@ class HatchFake:
 
 
 class HatchingTests(unittest.TestCase):
-    def run_hatch(self, backend, targets=(0, 90, 0, 0, 0), count=6, books=False, stop=lambda: False, callback=lambda p: None, mode="derived", growth=0, upgrade=True, bag_eggs=0, store_eggs=None):
+    def run_hatch(self, backend, targets=(0, 90, 0, 0, 0), count=6, books=False, stop=lambda: False, callback=lambda p: None, mode="derived", growth=0, upgrade=True, bag_eggs=0, store_eggs=None, target_slots=None):
         if store_eggs is None:
             store_eggs = count
+        if target_slots is None:
+            target_slots = ((growth, *targets),)
         return HatchRunner(
             backend,
             egg_quantities={"bag": bag_eggs, "store": store_eggs},
@@ -115,10 +117,9 @@ class HatchingTests(unittest.TestCase):
             HatchConfig(
                 310001,
                 count,
-                targets,
+                target_slots,
                 books,
                 mode,
-                growth,
                 upgrade,
             ),
             stop,
@@ -183,6 +184,48 @@ class HatchingTests(unittest.TestCase):
         self.assertEqual(result.reason, "target")
         self.assertEqual([pet["pet_id"] for pet in backend.bag], [1])
 
+    def test_second_candidate_can_match(self):
+        backend = HatchFake()
+        result = self.run_hatch(
+            backend,
+            count=1,
+            target_slots=(
+                (0, 0, 81, 0, 0, 0),
+                (100, 0, 80, 20, 30, 50),
+                None,
+            ),
+        )
+        self.assertEqual(result.reason, "target")
+        self.assertEqual(result.reached_ids, (1,))
+
+    def test_third_base_candidate_can_match(self):
+        backend = HatchFake()
+        result = self.run_hatch(
+            backend,
+            count=1,
+            mode="base",
+            target_slots=(
+                (0, 11, 0, 0, 0, 0),
+                None,
+                (100, 10, 10, 10, 10, 10),
+            ),
+        )
+        self.assertEqual(result.reason, "target")
+
+    def test_growth_and_five_fields_cannot_match_across_candidates(self):
+        backend = HatchFake()
+        result = self.run_hatch(
+            backend,
+            count=1,
+            target_slots=(
+                (100, 0, 81, 0, 0, 0),
+                (101, 0, 80, 20, 30, 50),
+                None,
+            ),
+        )
+        self.assertEqual(result.reason, "limit")
+        self.assertEqual(backend.collisions, [])
+
     def test_level_one_match_upgrades_only_collision_pets_to_level_five(self):
         backend = HatchFake(experience=6 * LEVEL_5_EXPERIENCE)
         progress = []
@@ -193,10 +236,9 @@ class HatchingTests(unittest.TestCase):
             HatchConfig(
                 310001,
                 6,
-                (0, 40, 20, 30, 50),
+                ((100, 0, 40, 20, 30, 50),),
                 auto_books=False,
                 mode="derived",
-                growth_target=100,
                 auto_upgrade=False,
             ),
             lambda: False,
@@ -405,6 +447,20 @@ class HatchingTests(unittest.TestCase):
                 self.run_hatch(backend, count=count, targets=targets)
         self.assertEqual(backend.bag[0]["pet_id"], 99)
         self.assertEqual(backend.store, [])
+
+    def test_invalid_candidate_slots_are_rejected(self):
+        invalid_slots = (
+            (None, None, None),
+            ((0, 0, 0, 0, 0, 0),),
+            ((1, 2, 3),),
+            ((-1, 0, 0, 0, 0, 0),),
+            ((1, 0, 0, 0, 0, 0),) * 4,
+        )
+        for target_slots in invalid_slots:
+            with self.subTest(target_slots=target_slots):
+                config = HatchConfig(310001, 1, target_slots)
+                with self.assertRaises(ValueError):
+                    config.validate()
 
 
 class HatchingProtocolTests(unittest.TestCase):

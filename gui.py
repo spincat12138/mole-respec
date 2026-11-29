@@ -2,6 +2,7 @@
 
 from gui_qt import (
     PetRespecApp,
+    automatic_hatch_target_groups,
     automatic_target_groups,
     build_wash_notification_metadata,
     format_map_location,
@@ -11,6 +12,7 @@ from gui_qt import (
 
 __all__ = (
     "PetRespecApp",
+    "automatic_hatch_target_groups",
     "automatic_target_groups",
     "build_wash_notification_metadata",
     "format_map_location",

@@ -33,25 +33,46 @@ def egg_species_name(egg_name: str) -> str:
 class HatchConfig:
     item_id: int
     count: int
-    targets: tuple[int, ...]
+    target_slots: tuple[tuple[int, ...] | None, ...]
     auto_books: bool = False
     mode: str = "derived"
-    growth_target: int = 0
     auto_upgrade: bool = True
+
+    @property
+    def target_groups(self) -> tuple[tuple[int, ...], ...]:
+        return tuple(group for group in self.target_slots if group is not None)
 
     def validate(self) -> None:
         if type(self.item_id) is not int or self.item_id <= 0:
             raise ValueError("请选择有效的蛋编号")
         if type(self.count) is not int or not 0 < self.count <= 2147483646:
             raise ValueError("开蛋数量必须是正整数")
-        if len(self.targets) != 5 or any(type(value) is not int or value < 0 for value in self.targets):
-            raise ValueError("预期五项必须是5个非负整数")
-        if type(self.growth_target) is not int or self.growth_target < 0:
-            raise ValueError("预期成长必须是非负整数")
-        if not self.growth_target and not any(self.targets):
-            raise ValueError("请至少填写成长或五项中的一项预期值")
         if self.mode not in ("base", "derived"):
             raise ValueError("请选择基础五项或战斗面板")
+        if len(self.target_slots) > 3:
+            raise ValueError("最多只能启用三组候选条件")
+        if not self.target_groups:
+            raise ValueError("至少选择一组候选条件")
+        for index, group in enumerate(self.target_slots, start=1):
+            if group is None:
+                continue
+            if len(group) != 6:
+                raise ValueError(f"候选 {index} 必须包含成长和五项共6个数值")
+            if any(type(value) is not int or value < 0 for value in group):
+                raise ValueError(f"候选 {index} 的期望数值必须是非负整数")
+            if not any(group):
+                raise ValueError(f"候选 {index} 至少填写一个大于 0 的期望数值")
+
+
+def is_hatch_target_reached(
+    pet: Mapping[str, object], config: HatchConfig
+) -> bool:
+    for growth_target, *targets in config.target_groups:
+        if growth_target and int(pet["grow_value"]) < growth_target:
+            continue
+        if is_target_reached(pet, 3, config.mode, tuple(targets)):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -214,11 +235,7 @@ class HatchRunner:
                 report(f"正在比较{batch_size}只宠物的1级数据")
             reached = tuple(
                 int(pet["pet_id"]) for pet in comparison_pets
-                if (
-                    not config.growth_target
-                    or int(pet["grow_value"]) >= config.growth_target
-                )
-                and is_target_reached(pet, 3, config.mode, config.targets)
+                if is_hatch_target_reached(pet, config)
             )
             if reached:
                 kept = next(

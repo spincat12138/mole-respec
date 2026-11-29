@@ -287,6 +287,46 @@ def automatic_target_groups(
     return tuple(groups)
 
 
+def automatic_hatch_target_groups(
+    basis: PetBasis,
+    mode: str,
+) -> tuple[tuple[int, ...], ...]:
+    if mode not in ("base", "derived"):
+        raise ValueError("请选择基础五项或战斗面板")
+    fields = BASE_FIELDS if mode == "base" else DERIVED_FIELDS
+    groups = []
+    for wave, included_keys in zip(AUTO_TARGET_WAVES, AUTO_TARGET_KEYS[mode]):
+        target_basis = apply_basis_wave(basis.base, wave)
+        unallocated = scenario(target_basis, 13, 0, (0, 0, 0, 0, 0))
+        allocation_points = default_prediction_points(
+            {
+                "strength": unallocated.efforts[1],
+                "intelligence": unallocated.efforts[4],
+            },
+            12,
+        )
+        result = scenario(target_basis, 13, 0, allocation_points)
+        values: dict[str, int] = {
+            "grow_value": round_display(basis.growth)
+        }
+        values.update(
+            (key, value) for (key, _), value in zip(BASE_FIELDS, result.efforts)
+        )
+        values.update(
+            (key, value) for (key, _), value in zip(DERIVED_FIELDS, result.battle)
+        )
+        if mode == "base":
+            values["intelligence"] = 0
+        groups.append((
+            values["grow_value"],
+            *(
+                values[key] if key in included_keys else 0
+                for key, _label in fields
+            ),
+        ))
+    return tuple(groups)
+
+
 def pet_skill_rows(
     pet: Mapping[str, object],
     skill_names: Mapping[int, str] | None = None,
@@ -1199,30 +1239,46 @@ class PetRespecApp(QMainWindow):
         self.hatch_base_mode.toggled.connect(self._render_hatch_target_fields)
         mode_layout.addWidget(self.hatch_base_mode)
         mode_layout.addWidget(self.hatch_derived_mode)
-        settings.addWidget(mode_widget, 0, 1, 2, 1)
+        settings.addWidget(mode_widget, 0, 1, 4, 1)
 
         self.hatch_growth_label = self._field_label("成长 ≥")
-        settings.addWidget(self.hatch_growth_label, 0, 2)
-        self.hatch_growth_entry = _line("0", 70)
-        self.hatch_growth_entry.setValidator(
-            QIntValidator(0, 999999999, self.hatch_growth_entry)
-        )
-        self.hatch_growth_entry.setFixedWidth(70)
-        self.hatch_growth_entry.setToolTip("0 表示忽略成长")
-        settings.addWidget(self.hatch_growth_entry, 1, 2)
+        settings.addWidget(self.hatch_growth_label, 0, 3)
 
         self.hatch_field_labels: list[QLabel] = []
-        self.hatch_target_entries: list[QLineEdit] = []
-        for column in range(3, 8):
+        for column in range(4, 9):
             label = self._field_label("")
             self.hatch_field_labels.append(label)
             settings.addWidget(label, 0, column)
-            entry = _line("0", 70)
-            entry.setValidator(QIntValidator(0, 999999999, entry))
-            entry.setFixedWidth(70)
-            entry.setToolTip("0 表示忽略该项")
-            self.hatch_target_entries.append(entry)
-            settings.addWidget(entry, 1, column)
+
+        self.hatch_target_group_checks: list[QCheckBox] = []
+        self.hatch_growth_entries: list[QLineEdit] = []
+        self.hatch_target_group_entries: list[list[QLineEdit]] = []
+        for group_index in range(3):
+            row = group_index + 1
+            check = QCheckBox(f"候选 {group_index + 1}")
+            check.setChecked(group_index == 0)
+            check.toggled.connect(lambda _checked: self._sync_controls())
+            settings.addWidget(check, row, 2)
+
+            growth_entry = _line("0", 70)
+            growth_entry.setValidator(QIntValidator(0, 999999999, growth_entry))
+            growth_entry.setFixedWidth(70)
+            growth_entry.setToolTip("0 表示忽略成长")
+            growth_entry.setEnabled(group_index == 0)
+            settings.addWidget(growth_entry, row, 3)
+
+            entries = []
+            for column in range(4, 9):
+                entry = _line("0", 70)
+                entry.setValidator(QIntValidator(0, 999999999, entry))
+                entry.setFixedWidth(70)
+                entry.setToolTip("0 表示忽略该项")
+                entry.setEnabled(group_index == 0)
+                entries.append(entry)
+                settings.addWidget(entry, row, column)
+            self.hatch_target_group_checks.append(check)
+            self.hatch_growth_entries.append(growth_entry)
+            self.hatch_target_group_entries.append(entries)
         settings.setColumnStretch(0, 1)
 
         options_widget = QWidget()
@@ -1238,7 +1294,7 @@ class PetRespecApp(QMainWindow):
         self.auto_hatch_books = QCheckBox("经验不足时自动使用经验书")
         self.auto_hatch_books.setChecked(True)
         options_layout.addWidget(self.auto_hatch_books)
-        settings.addWidget(options_widget, 3, 0)
+        settings.addWidget(options_widget, 4, 0, 1, 2)
 
         count_widget = QWidget()
         count_widget.setFixedWidth(142)
@@ -1258,19 +1314,27 @@ class PetRespecApp(QMainWindow):
         count_layout.addWidget(self.hatch_count_entry)
         settings.addWidget(
             count_widget,
+            4,
             3,
-            2,
             1,
             2,
             alignment=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
         )
 
+        self.hatch_fill_targets_button = self._button(
+            "一键填充", self._fill_hatch_target_candidates
+        )
+        self._set_standard_icon(
+            self.hatch_fill_targets_button,
+            QStyle.StandardPixmap.SP_DialogResetButton,
+        )
         self.hatch_simulator_button = self._button("基数模拟", self._open_hatch_basis_simulator)
         self.start_hatching_button = self._button("开始开蛋", self._start_hatching, True)
         self.stop_hatching_button = self._button("停止", self._stop_hatching)
         hatch_control_height = 38
         for widget in (
             self.hatch_count_entry,
+            self.hatch_fill_targets_button,
             self.hatch_simulator_button,
             self.start_hatching_button,
             self.stop_hatching_button,
@@ -1280,18 +1344,19 @@ class PetRespecApp(QMainWindow):
         actions_layout = QHBoxLayout(actions_widget)
         actions_layout.setContentsMargins(0, 0, 0, 0)
         actions_layout.setSpacing(8)
+        actions_layout.addWidget(self.hatch_fill_targets_button)
         actions_layout.addWidget(self.hatch_simulator_button)
         actions_layout.addWidget(self.start_hatching_button)
         actions_layout.addWidget(self.stop_hatching_button)
         settings.addWidget(
             actions_widget,
-            3,
             4,
+            5,
             1,
             4,
             alignment=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
         )
-        settings.setRowMinimumHeight(3, hatch_control_height)
+        settings.setRowMinimumHeight(4, hatch_control_height)
         layout.addLayout(settings)
 
         scroll = QScrollArea()
@@ -2107,6 +2172,33 @@ class PetRespecApp(QMainWindow):
         for widget, (key, label) in zip(self.hatch_field_labels, fields):
             widget.setText(f"{label} {'≤' if key in upper_keys else '≥'}")
 
+    def _fill_hatch_target_candidates(self) -> None:
+        index = self.hatch_egg_combo.currentIndex()
+        if index not in range(len(self.pet_egg_items)):
+            self._show_error("无法一键填充", "请选择蛋编号")
+            return
+        try:
+            species = egg_species_name(self.pet_egg_items[index][1])
+            server = "active" if self.backend.server >= 11 else "normal"
+            basis = find_pet_basis(species, server)
+            groups = automatic_hatch_target_groups(
+                basis,
+                "base" if self.hatch_base_mode.isChecked() else "derived",
+            )
+        except (LookupError, OSError, TypeError, ValueError) as exc:
+            self._show_error("无法一键填充", exc)
+            return
+        for check, growth_entry, entries, values in zip(
+            self.hatch_target_group_checks,
+            self.hatch_growth_entries,
+            self.hatch_target_group_entries,
+            groups,
+        ):
+            check.setChecked(True)
+            growth_entry.setText(str(values[0]))
+            for entry, value in zip(entries, values[1:]):
+                entry.setText(str(value))
+
     def _open_hatch_basis_simulator(self) -> None:
         index = self.hatch_egg_combo.currentIndex()
         if index not in range(len(self.pet_egg_items)):
@@ -2133,13 +2225,28 @@ class PetRespecApp(QMainWindow):
             item_id = self.hatch_egg_combo.currentData()
             if item_id is None:
                 raise ValueError("请选择蛋编号")
+            target_slots: list[tuple[int, ...] | None] = []
+            for check, growth_entry, entries in zip(
+                self.hatch_target_group_checks,
+                self.hatch_growth_entries,
+                self.hatch_target_group_entries,
+            ):
+                if not check.isChecked():
+                    target_slots.append(None)
+                    continue
+                try:
+                    target_slots.append((
+                        int(growth_entry.text().strip()),
+                        *(int(entry.text().strip()) for entry in entries),
+                    ))
+                except ValueError as exc:
+                    raise ValueError("候选条件必须是非负整数") from exc
             config = HatchConfig(
-                int(item_id),
-                self._read_misc_count(self.hatch_count_entry, "开蛋数量"),
-                tuple(int(entry.text().strip()) for entry in self.hatch_target_entries),
+                item_id=int(item_id),
+                count=self._read_misc_count(self.hatch_count_entry, "开蛋数量"),
+                target_slots=tuple(target_slots),
                 auto_books=self.auto_hatch_books.isChecked(),
                 mode="base" if self.hatch_base_mode.isChecked() else "derived",
-                growth_target=int(self.hatch_growth_entry.text().strip()),
                 auto_upgrade=self.auto_hatch_upgrade.isChecked(),
             )
             config.validate()
@@ -3064,9 +3171,26 @@ class PetRespecApp(QMainWindow):
         )
         for widget in (self.pet_egg_combo, self.pet_egg_count_entry, self.open_pet_eggs_button, self.map_combo, self.teleport_button):
             widget.setEnabled(idle and self.connected)
-        for widget in (self.hatch_egg_combo, self.hatch_count_entry, self.hatch_growth_entry, self.hatch_base_mode, self.hatch_derived_mode, self.auto_hatch_upgrade, *self.hatch_target_entries):
+        for widget in (
+            self.hatch_egg_combo,
+            self.hatch_count_entry,
+            self.hatch_base_mode,
+            self.hatch_derived_mode,
+            self.auto_hatch_upgrade,
+            *self.hatch_target_group_checks,
+        ):
             widget.setEnabled(idle)
+        for check, growth_entry, entries in zip(
+            self.hatch_target_group_checks,
+            self.hatch_growth_entries,
+            self.hatch_target_group_entries,
+        ):
+            enabled = idle and check.isChecked()
+            growth_entry.setEnabled(enabled)
+            for entry in entries:
+                entry.setEnabled(enabled)
         self.auto_hatch_books.setEnabled(idle)
+        self.hatch_fill_targets_button.setEnabled(idle)
         self.hatch_simulator_button.setEnabled(idle)
         self.start_hatching_button.setEnabled(idle and self.connected)
         self.stop_hatching_button.setEnabled(self.busy_action == "hatch")
