@@ -378,6 +378,19 @@ class ProtocolBackend:
         game_socket, uid_bytes = self._session()
         self._moer._collide_pets(game_socket, uid_bytes, first_id, second_id)
 
+    def load_bag_egg_quantities(self) -> dict[int, int]:
+        game_socket, uid_bytes = self._session()
+        return self._moer._get_bag_pet_egg_quantities(
+            game_socket, uid_bytes
+        )
+
+    def store_item_in_warehouse(self, item_id: int, count: int) -> None:
+        self._validate_positive_count(count)
+        game_socket, uid_bytes = self._session()
+        self._moer._store_item_in_warehouse(
+            game_socket, uid_bytes, int(item_id), count
+        )
+
     def record_hatch_result(self, pet: Mapping[str, object]) -> None:
         self._moer._record_pet_result(
             pet, "开蛋", self.uid, self.server,

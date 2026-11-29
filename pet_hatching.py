@@ -90,6 +90,8 @@ class HatchBackend(Protocol):
     ) -> tuple[int, int]: ...
     def add_hatch_experience(self, pet_id: int, experience: int) -> None: ...
     def collide_pets(self, first_id: int, second_id: int) -> None: ...
+    def load_bag_egg_quantities(self) -> dict[int, int]: ...
+    def store_item_in_warehouse(self, item_id: int, count: int) -> None: ...
     def record_hatch_result(self, pet: Mapping[str, object]) -> None: ...
 
 
@@ -105,6 +107,7 @@ class HatchRunner:
         quantities = egg_quantities or {}
         self.remaining_bag_eggs = quantities.get("bag", 0)
         self.remaining_store_eggs = quantities.get("store", 0)
+        self.stored_egg_rewards: dict[int, int] = {}
 
     def _result(
         self,
@@ -248,6 +251,7 @@ class HatchRunner:
                 pair_count = self._store_and_collide(
                     collision_pets,
                     {kept_id},
+                    config.item_id,
                     lambda: False,
                     lambda message: report(message, (kept_id,)),
                 )
@@ -282,7 +286,7 @@ class HatchRunner:
                     return self._result("stopped", opened)
                 collision_pets = upgraded
             pair_count = self._store_and_collide(
-                collision_pets, set(), should_stop, report
+                collision_pets, set(), config.item_id, should_stop, report
             )
             if pair_count is None:
                 return self._result("stopped", opened)
@@ -377,6 +381,7 @@ class HatchRunner:
         self,
         pets: tuple[Mapping[str, object], ...],
         expected_bag_ids: set[int],
+        egg_item_id: int,
         should_stop: Callable[[], bool],
         report: Callable[[str], None],
     ) -> int | None:
@@ -392,6 +397,7 @@ class HatchRunner:
         if not all(int(pet["pet_id"]) in stored_ids for pet in pets):
             raise RuntimeError("仓库缺少待处理宠物，已停止碰蛋")
         pair_count = len(pets) // 2
+        bag_egg_quantities = self.backend.load_bag_egg_quantities()
         for index in range(0, pair_count * 2, 2):
             if should_stop():
                 return None
@@ -399,6 +405,29 @@ class HatchRunner:
             self.backend.collide_pets(
                 int(pets[index]["pet_id"]),
                 int(pets[index + 1]["pet_id"]),
+            )
+            updated_quantities = self.backend.load_bag_egg_quantities()
+            rewards = {
+                item_id: quantity - bag_egg_quantities.get(item_id, 0)
+                for item_id, quantity in updated_quantities.items()
+                if quantity > bag_egg_quantities.get(item_id, 0)
+            }
+            if not rewards:
+                raise RuntimeError(
+                    "碰蛋后未检测到新增精灵蛋，已停止，请刷新检查"
+                )
+            reward_count = 0
+            for item_id, quantity in rewards.items():
+                self.backend.store_item_in_warehouse(item_id, quantity)
+                self.stored_egg_rewards[item_id] = (
+                    self.stored_egg_rewards.get(item_id, 0) + quantity
+                )
+                if item_id == egg_item_id:
+                    self.remaining_store_eggs += quantity
+                reward_count += quantity
+            report(
+                f"第 {index // 2 + 1}/{pair_count} 次碰蛋完成，"
+                f"获得的{reward_count}个蛋已存入仓库"
             )
         return pair_count
 

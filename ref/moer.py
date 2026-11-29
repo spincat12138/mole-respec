@@ -1325,25 +1325,42 @@ def eatwz(s, str2, pet, num, item_quantities):
     print('%s剩余数量：%d' % (_XD_ITEM_TYPES[num], item_quantities[item_id]))
 
 
-def _fetch_item_from_store(s, str2, item_id, quantity):
-    '''
-    从仓库中获取指定id的物品
-    :param s: socket连接
-    :param str2: 玩家米米号
-    :param item_id: 物品ID
-    :param quantity: 数量
-    '''
+def _move_item_storage(s, str2, direction, item_id, quantity):
+    """移动道具并消费对应1123回包，避免同命令回包串批。"""
+    if direction not in (0, 1):
+        raise ValueError('道具仓库移动方向必须是0或1')
     if type(item_id) is not int or not 0 < item_id <= 0xFFFFFFFF:
         raise ValueError('仓库物品ID必须是uint32正整数')
     if type(quantity) is not int or not 0 < quantity <= 0xFFFFFFFF:
-        raise ValueError('仓库取物数量必须是uint32正整数')
+        raise ValueError('道具仓库移动数量必须是uint32正整数')
     response = _send_tmf_request(
         s,
         str2,
         1123,
-        struct.pack('>III', 0, item_id, quantity),
+        struct.pack('>III', direction, item_id, quantity),
     )
     _parse_tmf_response_payload(response, 1123)
+
+
+def _fetch_item_from_store(s, str2, item_id, quantity):
+    """从仓库中获取指定数量的道具。"""
+    _move_item_storage(s, str2, 0, item_id, quantity)
+
+
+def _store_item_in_warehouse(s, str2, item_id, quantity):
+    """将指定数量的背包道具放入仓库，不读取道具列表。"""
+    _move_item_storage(s, str2, 1, item_id, quantity)
+
+
+def _get_bag_pet_egg_quantities(s, str2):
+    """读取背包内各类精灵蛋数量，用于识别碰蛋产物。"""
+    items, _ = _get_prop_bag_info(s, str2)
+    quantities = {item_id: 0 for item_id, _name in _PET_EGG_ITEMS}
+    for item in items:
+        item_id = int(item['item_id'])
+        if item_id in quantities:
+            quantities[item_id] += int(item['quantity'])
+    return quantities
 
 
 def _send_pet_egg_packets(s, str2, item_id, quantity):

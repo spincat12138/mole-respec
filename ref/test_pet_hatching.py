@@ -34,6 +34,9 @@ class HatchFake:
         self.allocations = []
         self.records = []
         self.egg_batches = []
+        self.stored_items = []
+        self.collision_reward_item_id = 310099
+        self.bag_egg_quantities = {}
         self.fail_store = False
         self.reverse_reads = False
         self.bad_upgrade = False
@@ -85,6 +88,17 @@ class HatchFake:
     def collide_pets(self, first, second):
         self.collisions.append((first, second))
         self.store = [pet for pet in self.store if pet["pet_id"] not in (first, second)]
+        item_id = self.collision_reward_item_id
+        self.bag_egg_quantities[item_id] = (
+            self.bag_egg_quantities.get(item_id, 0) + 1
+        )
+
+    def load_bag_egg_quantities(self):
+        return dict(self.bag_egg_quantities)
+
+    def store_item_in_warehouse(self, item_id, count):
+        self.stored_items.append((item_id, count))
+        self.bag_egg_quantities[item_id] -= count
 
     def record_hatch_result(self, pet):
         self.records.append(dict(pet))
@@ -263,6 +277,7 @@ class HatchingTests(unittest.TestCase):
             {11, 99},
         )
         self.assertEqual(backend.egg_batches, [(6, 6), (5, 5)])
+        self.assertEqual(backend.stored_items, [(310099, 1)] * 5)
         self.assertEqual(result.remaining_bag_eggs, 0)
         self.assertEqual(result.remaining_store_eggs, 0)
 
@@ -275,8 +290,25 @@ class HatchingTests(unittest.TestCase):
             store_eggs=10,
         )
         self.assertEqual(backend.egg_batches, [(6, 0), (5, 3)])
+        self.assertEqual(backend.stored_items, [(310099, 1)] * 5)
         self.assertEqual(result.remaining_bag_eggs, 0)
         self.assertEqual(result.remaining_store_eggs, 7)
+
+    def test_each_collision_stores_the_resulting_egg_in_warehouse(self):
+        backend = HatchFake()
+        result = self.run_hatch(backend, count=6)
+        self.assertEqual(backend.collisions, [(1, 2), (3, 4), (5, 6)])
+        self.assertEqual(backend.stored_items, [(310099, 1)] * 3)
+        self.assertEqual(result.remaining_bag_eggs, 0)
+        self.assertEqual(result.remaining_store_eggs, 0)
+        self.assertEqual(backend.bag_egg_quantities[310099], 0)
+
+    def test_selected_egg_count_only_increases_when_collision_returns_it(self):
+        backend = HatchFake()
+        backend.collision_reward_item_id = 310001
+        result = self.run_hatch(backend, count=6)
+        self.assertEqual(backend.stored_items, [(310001, 1)] * 3)
+        self.assertEqual(result.remaining_store_eggs, 3)
 
     def test_single_pet_final_batch_is_stored_without_collision(self):
         backend = HatchFake()
@@ -428,6 +460,18 @@ class HatchingProtocolTests(unittest.TestCase):
             struct.pack(">III", 0, item_id, 6),
         )
 
+    def test_fetch_item_rejects_nonzero_result_code(self):
+        item_id = self.moer._PET_EGG_ITEMS[0][0]
+        with mock.patch.object(
+            self.moer,
+            "_send_tmf_request",
+            return_value=self.response(1123, error=200160),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "错误码200160"):
+                self.moer._fetch_item_from_store(
+                    object(), [0, 0, 0, 1], item_id, 6
+                )
+
     def test_fetch_item_error_stops_before_opening_eggs(self):
         item_id = self.moer._PET_EGG_ITEMS[0][0]
         sock, uid = object(), [0, 0, 0, 1]
@@ -467,6 +511,35 @@ class HatchingProtocolTests(unittest.TestCase):
         fetch.assert_not_called()
         open_eggs.assert_called_once_with(sock, uid, item_id, 6)
         self.assertEqual(remaining, (2, 9))
+
+    def test_collision_egg_store_request_uses_direction_one(self):
+        item_id = self.moer._PET_EGG_ITEMS[0][0]
+        sock = object()
+        uid = [0, 0, 0, 1]
+        with mock.patch.object(
+            self.moer,
+            "_send_tmf_request",
+            return_value=self.response(1123),
+        ) as send:
+            self.moer._store_item_in_warehouse(sock, uid, item_id, 1)
+        send.assert_called_once_with(
+            sock,
+            uid,
+            1123,
+            struct.pack(">III", 1, item_id, 1),
+        )
+
+    def test_storage_move_rejects_other_result_codes(self):
+        item_id = self.moer._PET_EGG_ITEMS[0][0]
+        with mock.patch.object(
+            self.moer,
+            "_send_tmf_request",
+            return_value=self.response(1123, error=9),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "错误码9"):
+                self.moer._store_item_in_warehouse(
+                    object(), [0, 0, 0, 1], item_id, 1
+                )
 
     def test_hatch_upgrade_auto_allocates_free_points(self):
         backend = ProtocolBackend()

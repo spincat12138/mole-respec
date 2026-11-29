@@ -2186,6 +2186,7 @@ class PetRespecApp(QMainWindow):
                     self.backend.load_item_quantities(),
                     runner.remaining_bag_eggs,
                     runner.remaining_store_eggs,
+                    tuple(sorted(runner.stored_egg_rewards.items())),
                     (
                         result.remaining_experience
                         if result is not None
@@ -3102,6 +3103,7 @@ class PetRespecApp(QMainWindow):
                     self.item_quantities,
                     remaining_bag_eggs,
                     remaining_store_eggs,
+                    stored_egg_rewards,
                     self.exp_tree_experience,
                 ) = state
                 self.misc_item_quantities.setdefault(
@@ -3110,6 +3112,13 @@ class PetRespecApp(QMainWindow):
                     bag=remaining_bag_eggs,
                     store=remaining_store_eggs,
                 )
+                for item_id, count in stored_egg_rewards:
+                    if item_id == config.item_id:
+                        continue
+                    quantity = self.misc_item_quantities.setdefault(
+                        item_id, {"bag": 0, "store": 0}
+                    )
+                    quantity["store"] = int(quantity.get("store", 0)) + count
                 self.selected_pet = None
                 self.selected_pet_location = None
                 self._render_pet_list()
