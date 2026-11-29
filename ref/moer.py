@@ -1333,13 +1333,28 @@ def _fetch_item_from_store(s, str2, item_id, quantity):
     :param item_id: 物品ID
     :param quantity: 数量
     '''
-    item_id_bytes = int(item_id).to_bytes(4, byteorder='big')
-    quantity_bytes = int(quantity).to_bytes(4, byteorder='big')
-    packet = [0, 0, 0, 30, 4, 99, *str2, 0, 0, random.randint(5, 6), random.randint(0, 255), 0, 0, 0, 0,
-              0, 0, 0, 0, *item_id_bytes, *quantity_bytes]
-    t1 = tuple(packet)
-    req = struct.pack(*('30B',), *t1)
-    s.send(req)
+    if type(item_id) is not int or not 0 < item_id <= 0xFFFFFFFF:
+        raise ValueError('仓库物品ID必须是uint32正整数')
+    if type(quantity) is not int or not 0 < quantity <= 0xFFFFFFFF:
+        raise ValueError('仓库取物数量必须是uint32正整数')
+    response = _send_tmf_request(
+        s,
+        str2,
+        1123,
+        struct.pack('>III', 0, item_id, quantity),
+    )
+    _parse_tmf_response_payload(response, 1123)
+
+
+def _send_pet_egg_packets(s, str2, item_id, quantity):
+    """发送指定数量的开蛋请求，不读取或推断道具库存。"""
+    packet = _build_tmf_request(
+        str2, _OPEN_PET_EGG_COMMAND, item_id.to_bytes(4, byteorder='big'))
+    for index in range(quantity):
+        s.send(packet)
+        if (index + 1) % 6 == 0 and index + 1 < quantity:
+            time.sleep(1)
+    time.sleep(1)
 
 
 def _open_pet_eggs(s, str2, item_id, quantity):
@@ -1372,27 +1387,20 @@ def _open_pet_eggs(s, str2, item_id, quantity):
     if store_fetch_quantity > 0:
         _fetch_item_from_store(
             s, str2, item_id, store_fetch_quantity)
-    packet = _build_tmf_request(
-        str2, _OPEN_PET_EGG_COMMAND, item_id.to_bytes(4, byteorder='big'))
-    for index in range(quantity):
-        s.send(packet)
-        if (index + 1) % 6 == 0 and index + 1 < quantity:
-            time.sleep(1)
-    time.sleep(1)
+    _send_pet_egg_packets(s, str2, item_id, quantity)
 
 
-def _open_stored_pet_eggs(s, str2, item_id, quantity):
-    """开蛋任务优先使用背包中的蛋，不足部分再从仓库补齐。"""
+def _open_stored_pet_eggs(
+        s, str2, item_id, quantity, bag_quantity, store_quantity):
+    """按本地库存账本补足并开启一批蛋，返回扣减后的数量。"""
     if item_id not in {egg_id for egg_id, _name in _PET_EGG_ITEMS}:
         raise ValueError('所选物品不是已知的精灵蛋')
     if type(quantity) is not int or quantity not in range(1, 7):
         raise ValueError('单批开蛋数量必须为1到6')
-    bag, _ = _get_prop_bag_info(s, str2)
-    store, _ = _get_prop_store_info(s, str2)
-    bag_quantity = sum(
-        item['quantity'] for item in bag if item['item_id'] == item_id)
-    store_quantity = sum(
-        item['quantity'] for item in store if item['item_id'] == item_id)
+    if any(
+            type(value) is not int or value < 0
+            for value in (bag_quantity, store_quantity)):
+        raise ValueError('本地精灵蛋数量无效，请刷新后重试')
     if bag_quantity + store_quantity < quantity:
         raise ValueError(
             '精灵蛋数量不足：需要%d，背包%d，仓库%d，合计%d' %
@@ -1401,13 +1409,11 @@ def _open_stored_pet_eggs(s, str2, item_id, quantity):
     fetch_quantity = max(0, quantity - bag_quantity)
     if fetch_quantity:
         _fetch_item_from_store(s, str2, item_id, fetch_quantity)
-        bag, _ = _get_prop_bag_info(s, str2)
-        after = sum(
-            item['quantity'] for item in bag if item['item_id'] == item_id)
-        if after != bag_quantity + fetch_quantity:
-            raise RuntimeError(
-                '从仓库补充蛋后的背包数量不符合预期，已停止开蛋')
-    _open_pet_eggs(s, str2, item_id, quantity)
+    _send_pet_egg_packets(s, str2, item_id, quantity)
+    return (
+        bag_quantity + fetch_quantity - quantity,
+        store_quantity - fetch_quantity,
+    )
 
 
 def _collide_pets(s, str2, first_id, second_id):

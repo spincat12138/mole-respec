@@ -71,6 +71,8 @@ class HatchResult:
     opened: int
     reached_ids: tuple[int, ...] = ()
     remaining_experience: int | None = None
+    remaining_bag_eggs: int = 0
+    remaining_store_eggs: int = 0
 
 
 class HatchBackend(Protocol):
@@ -79,7 +81,13 @@ class HatchBackend(Protocol):
     def move_pet_to_store(self, pet: Mapping[str, object]) -> None: ...
     def load_exp_tree_experience(self) -> int: ...
     def use_experience_books(self, count: int) -> None: ...
-    def open_stored_pet_eggs(self, item_id: int, count: int) -> None: ...
+    def open_stored_pet_eggs(
+        self,
+        item_id: int,
+        count: int,
+        bag_quantity: int,
+        store_quantity: int,
+    ) -> tuple[int, int]: ...
     def add_hatch_experience(self, pet_id: int, experience: int) -> None: ...
     def collide_pets(self, first_id: int, second_id: int) -> None: ...
     def record_hatch_result(self, pet: Mapping[str, object]) -> None: ...
@@ -90,9 +98,13 @@ class HatchRunner:
         self,
         backend: HatchBackend,
         remaining_experience: int | None = None,
+        egg_quantities: Mapping[str, int] | None = None,
     ) -> None:
         self.backend = backend
         self.remaining_experience = remaining_experience
+        quantities = egg_quantities or {}
+        self.remaining_bag_eggs = quantities.get("bag", 0)
+        self.remaining_store_eggs = quantities.get("store", 0)
 
     def _result(
         self,
@@ -105,6 +117,8 @@ class HatchRunner:
             opened,
             reached_ids,
             self.remaining_experience,
+            self.remaining_bag_eggs,
+            self.remaining_store_eggs,
         )
 
     def run(
@@ -114,6 +128,7 @@ class HatchRunner:
         on_progress: Callable[[HatchProgress], None],
     ) -> HatchResult:
         config.validate()
+        self._validate_egg_inventory(config.count)
         opened = completed = 0
         one: tuple[Mapping[str, object], ...] = ()
         thirteen: tuple[Mapping[str, object], ...] = ()
@@ -162,7 +177,15 @@ class HatchRunner:
             if self.backend.load_pets():
                 raise RuntimeError("背包出现非本批宠物，已停止开蛋")
             report(f"准备开启{batch_size}个蛋")
-            self.backend.open_stored_pet_eggs(config.item_id, batch_size)
+            (
+                self.remaining_bag_eggs,
+                self.remaining_store_eggs,
+            ) = self.backend.open_stored_pet_eggs(
+                config.item_id,
+                batch_size,
+                self.remaining_bag_eggs,
+                self.remaining_store_eggs,
+            )
             opened += batch_size
             report(f"{batch_size}个蛋已开启，正在读取1级数据")
             pets = self.backend.load_pets()
@@ -272,6 +295,18 @@ class HatchRunner:
             else:
                 report(f"本批{pair_count}次碰蛋已完成")
         return self._result("limit", opened)
+
+    def _validate_egg_inventory(self, required: int) -> None:
+        quantities = (self.remaining_bag_eggs, self.remaining_store_eggs)
+        if any(type(value) is not int or value < 0 for value in quantities):
+            raise ValueError("本地精灵蛋数量无效，请刷新后重试")
+        available = sum(quantities)
+        if available < required:
+            raise ValueError(
+                f"精灵蛋数量不足：需要{required}，背包"
+                f"{self.remaining_bag_eggs}，仓库{self.remaining_store_eggs}，"
+                f"合计{available}"
+            )
 
     def _prepare_experience(self, config: HatchConfig) -> None:
         experience_per_pet = (

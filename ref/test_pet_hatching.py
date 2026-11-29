@@ -33,6 +33,7 @@ class HatchFake:
         self.collisions = []
         self.allocations = []
         self.records = []
+        self.egg_batches = []
         self.fail_store = False
         self.reverse_reads = False
         self.bad_upgrade = False
@@ -57,9 +58,19 @@ class HatchFake:
         self.books.append(count)
         self.experience += count * 99999
 
-    def open_stored_pet_eggs(self, item_id, count):
+    def open_stored_pet_eggs(
+        self, item_id, count, bag_quantity, store_quantity
+    ):
+        fetch_quantity = max(0, count - bag_quantity)
+        if fetch_quantity > store_quantity:
+            raise ValueError("精灵蛋数量不足")
+        self.egg_batches.append((count, fetch_quantity))
         self.bag.extend(make_pet(i) for i in range(self.opened + 1, self.opened + count + 1))
         self.opened += count
+        return (
+            bag_quantity + fetch_quantity - count,
+            store_quantity - fetch_quantity,
+        )
 
     def add_hatch_experience(self, pet_id, experience):
         self.allocations.append((pet_id, experience))
@@ -80,8 +91,13 @@ class HatchFake:
 
 
 class HatchingTests(unittest.TestCase):
-    def run_hatch(self, backend, targets=(0, 90, 0, 0, 0), count=6, books=False, stop=lambda: False, callback=lambda p: None, mode="derived", growth=0, upgrade=True):
-        return HatchRunner(backend).run(
+    def run_hatch(self, backend, targets=(0, 90, 0, 0, 0), count=6, books=False, stop=lambda: False, callback=lambda p: None, mode="derived", growth=0, upgrade=True, bag_eggs=0, store_eggs=None):
+        if store_eggs is None:
+            store_eggs = count
+        return HatchRunner(
+            backend,
+            egg_quantities={"bag": bag_eggs, "store": store_eggs},
+        ).run(
             HatchConfig(
                 310001,
                 count,
@@ -156,7 +172,9 @@ class HatchingTests(unittest.TestCase):
     def test_level_one_match_upgrades_only_collision_pets_to_level_five(self):
         backend = HatchFake(experience=6 * LEVEL_5_EXPERIENCE)
         progress = []
-        runner = HatchRunner(backend)
+        runner = HatchRunner(
+            backend, egg_quantities={"bag": 0, "store": 6}
+        )
         result = runner.run(
             HatchConfig(
                 310001,
@@ -244,6 +262,21 @@ class HatchingTests(unittest.TestCase):
             {pet["pet_id"] for pet in backend.store},
             {11, 99},
         )
+        self.assertEqual(backend.egg_batches, [(6, 6), (5, 5)])
+        self.assertEqual(result.remaining_bag_eggs, 0)
+        self.assertEqual(result.remaining_store_eggs, 0)
+
+    def test_each_batch_uses_bag_first_and_fetches_only_current_shortage(self):
+        backend = HatchFake()
+        result = self.run_hatch(
+            backend,
+            count=11,
+            bag_eggs=8,
+            store_eggs=10,
+        )
+        self.assertEqual(backend.egg_batches, [(6, 0), (5, 3)])
+        self.assertEqual(result.remaining_bag_eggs, 0)
+        self.assertEqual(result.remaining_store_eggs, 7)
 
     def test_single_pet_final_batch_is_stored_without_collision(self):
         backend = HatchFake()
@@ -320,9 +353,12 @@ class HatchingTests(unittest.TestCase):
         backend = HatchFake()
         real_open = backend.open_stored_pet_eggs
 
-        def extra_pet(item_id, count):
-            real_open(item_id, count)
+        def extra_pet(item_id, count, bag_quantity, store_quantity):
+            remaining = real_open(
+                item_id, count, bag_quantity, store_quantity
+            )
             backend.bag.append(make_pet(900))
+            return remaining
 
         backend.open_stored_pet_eggs = extra_pet
         with self.assertRaisesRegex(RuntimeError, "不是本批预期的6只"):
@@ -369,34 +405,68 @@ class HatchingProtocolTests(unittest.TestCase):
 
     def test_total_egg_shortage_never_opens_eggs(self):
         item_id = self.moer._PET_EGG_ITEMS[0][0]
-        with mock.patch.object(self.moer, "_get_prop_bag_info", return_value=([], 0)), mock.patch.object(self.moer, "_get_prop_store_info", return_value=([{"item_id": item_id, "quantity": 5}], 1)), mock.patch.object(self.moer, "_open_pet_eggs") as open_eggs:
+        with mock.patch.object(self.moer, "_send_pet_egg_packets") as open_eggs:
             with self.assertRaisesRegex(ValueError, "精灵蛋数量不足"):
-                self.moer._open_stored_pet_eggs(object(), [0, 0, 0, 1], item_id, 6)
+                self.moer._open_stored_pet_eggs(
+                    object(), [0, 0, 0, 1], item_id, 6, 0, 5
+                )
         open_eggs.assert_not_called()
 
-    def test_unconfirmed_fetch_never_opens_eggs(self):
-        item_id = self.moer._PET_EGG_ITEMS[0][0]
-        with mock.patch.object(self.moer, "_get_prop_store_info", return_value=([{"item_id": item_id, "quantity": 6}], 1)), mock.patch.object(self.moer, "_get_prop_bag_info", return_value=([], 0)), mock.patch.object(self.moer, "_fetch_item_from_store"), mock.patch.object(self.moer, "_open_pet_eggs") as open_eggs:
-            with self.assertRaisesRegex(RuntimeError, "补充蛋后的背包数量"):
-                self.moer._open_stored_pet_eggs(object(), [0, 0, 0, 1], item_id, 6)
-        open_eggs.assert_not_called()
-
-    def test_fetches_only_the_shortage_when_bag_has_eggs(self):
+    def test_fetch_item_from_store_waits_for_success_response(self):
         item_id = self.moer._PET_EGG_ITEMS[0][0]
         sock, uid = object(), [0, 0, 0, 1]
-        bag_reads = [([{"item_id": item_id, "quantity": count}], 1) for count in (3, 6)]
-        with mock.patch.object(self.moer, "_get_prop_store_info", return_value=([{"item_id": item_id, "quantity": 3}], 1)), mock.patch.object(self.moer, "_get_prop_bag_info", side_effect=bag_reads), mock.patch.object(self.moer, "_fetch_item_from_store") as fetch, mock.patch.object(self.moer, "_open_pet_eggs") as open_eggs:
-            self.moer._open_stored_pet_eggs(sock, uid, item_id, 6)
+        with mock.patch.object(
+            self.moer,
+            "_send_tmf_request",
+            return_value=self.response(1123),
+        ) as send:
+            self.moer._fetch_item_from_store(sock, uid, item_id, 6)
+        send.assert_called_once_with(
+            sock,
+            uid,
+            1123,
+            struct.pack(">III", 0, item_id, 6),
+        )
+
+    def test_fetch_item_error_stops_before_opening_eggs(self):
+        item_id = self.moer._PET_EGG_ITEMS[0][0]
+        sock, uid = object(), [0, 0, 0, 1]
+        with mock.patch.object(
+            self.moer,
+            "_send_tmf_request",
+            return_value=self.response(1123, error=9),
+        ), mock.patch.object(
+            self.moer, "_send_pet_egg_packets"
+        ) as open_eggs:
+            with self.assertRaisesRegex(RuntimeError, "错误码9"):
+                self.moer._open_stored_pet_eggs(
+                    sock, uid, item_id, 6, 0, 6
+                )
+        open_eggs.assert_not_called()
+
+    def test_fetches_only_current_batch_shortage_without_inventory_reads(self):
+        item_id = self.moer._PET_EGG_ITEMS[0][0]
+        sock, uid = object(), [0, 0, 0, 1]
+        with mock.patch.object(self.moer, "_get_prop_store_info") as load_store, mock.patch.object(self.moer, "_get_prop_bag_info") as load_bag, mock.patch.object(self.moer, "_fetch_item_from_store") as fetch, mock.patch.object(self.moer, "_send_pet_egg_packets") as open_eggs:
+            remaining = self.moer._open_stored_pet_eggs(
+                sock, uid, item_id, 5, 2, 10
+            )
         fetch.assert_called_once_with(sock, uid, item_id, 3)
-        open_eggs.assert_called_once_with(sock, uid, item_id, 6)
+        open_eggs.assert_called_once_with(sock, uid, item_id, 5)
+        load_bag.assert_not_called()
+        load_store.assert_not_called()
+        self.assertEqual(remaining, (0, 7))
 
     def test_bag_eggs_are_used_without_fetching_storage(self):
         item_id = self.moer._PET_EGG_ITEMS[0][0]
         sock, uid = object(), [0, 0, 0, 1]
-        with mock.patch.object(self.moer, "_get_prop_bag_info", return_value=([{"item_id": item_id, "quantity": 8}], 1)), mock.patch.object(self.moer, "_get_prop_store_info", return_value=([{"item_id": item_id, "quantity": 9}], 1)), mock.patch.object(self.moer, "_fetch_item_from_store") as fetch, mock.patch.object(self.moer, "_open_pet_eggs") as open_eggs:
-            self.moer._open_stored_pet_eggs(sock, uid, item_id, 6)
+        with mock.patch.object(self.moer, "_fetch_item_from_store") as fetch, mock.patch.object(self.moer, "_send_pet_egg_packets") as open_eggs:
+            remaining = self.moer._open_stored_pet_eggs(
+                sock, uid, item_id, 6, 8, 9
+            )
         fetch.assert_not_called()
         open_eggs.assert_called_once_with(sock, uid, item_id, 6)
+        self.assertEqual(remaining, (2, 9))
 
     def test_hatch_upgrade_auto_allocates_free_points(self):
         backend = ProtocolBackend()

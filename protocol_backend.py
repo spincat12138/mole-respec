@@ -346,9 +346,22 @@ class ProtocolBackend:
     def teleport_to_map(self, map_id: int, x: int, y: int) -> None:
         self._enter_map(map_id, x, y)
 
-    def open_stored_pet_eggs(self, item_id: int, count: int) -> None:
+    def open_stored_pet_eggs(
+        self,
+        item_id: int,
+        count: int,
+        bag_quantity: int,
+        store_quantity: int,
+    ) -> tuple[int, int]:
         game_socket, uid_bytes = self._session()
-        self._moer._open_stored_pet_eggs(game_socket, uid_bytes, item_id, count)
+        return self._moer._open_stored_pet_eggs(
+            game_socket,
+            uid_bytes,
+            item_id,
+            count,
+            bag_quantity,
+            store_quantity,
+        )
 
     def add_hatch_experience(self, pet_id: int, experience: int) -> None:
         self._validate_positive_count(experience)

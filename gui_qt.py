@@ -169,6 +169,51 @@ def build_hatch_notification_metadata(
     return tuple(lines)
 
 
+def build_pet_prediction_notification_lines(
+    pet: Mapping[str, object],
+    species: str,
+    server: str,
+) -> tuple[str, ...]:
+    """Build the shared basis and 10-turn level-99 prediction notice."""
+    try:
+        basis = find_pet_basis(species, server)
+        points = default_prediction_points(
+            pet, int(pet["attr_point_applied"])
+        )
+        prediction = predict_pet(
+            pet, basis, points, int(pet["grow_value"])
+        )
+        candidate = prediction.candidates[0]
+        base_text = "；".join(
+            f"{label} {value:g}（{wave:+g}）"
+            for (_key, label), value, wave in zip(
+                BASE_FIELDS, candidate.base, candidate.base_wave
+            )
+        )
+        ten_turn = candidate.scenarios[2]
+        ten_turn_efforts = "；".join(
+            f"{label} {value}"
+            for (_key, label), value in zip(
+                BASE_FIELDS, ten_turn.efforts
+            )
+        )
+        ten_turn_battle = "；".join(
+            f"{label} {value}"
+            for (_key, label), value in zip(
+                DERIVED_FIELDS, ten_turn.battle
+            )
+        )
+        return (
+            f"**0转基数：** {base_text}"
+            f"\n\n（共 {prediction.candidate_count} 套候选，展示权重最高结果）",
+            "**10转99级预测：**"
+            f"\n\n基础五项：{ten_turn_efforts}"
+            f"\n\n战斗面板：{ten_turn_battle}",
+        )
+    except (KeyError, LookupError, OSError, TypeError, ValueError) as exc:
+        return (f"**0转基数：** 计算失败：{exc}",)
+
+
 def format_map_location(
     location: tuple[int, int, int, int] | None,
     *,
@@ -2085,11 +2130,11 @@ class PetRespecApp(QMainWindow):
         if not self.connected or self.busy_action:
             return
         try:
-            index = self.hatch_egg_combo.currentIndex()
-            if index not in range(len(self.pet_egg_items)):
+            item_id = self.hatch_egg_combo.currentData()
+            if item_id is None:
                 raise ValueError("请选择蛋编号")
             config = HatchConfig(
-                self.pet_egg_items[index][0],
+                int(item_id),
                 self._read_misc_count(self.hatch_count_entry, "开蛋数量"),
                 tuple(int(entry.text().strip()) for entry in self.hatch_target_entries),
                 auto_books=self.auto_hatch_books.isChecked(),
@@ -2098,6 +2143,19 @@ class PetRespecApp(QMainWindow):
                 auto_upgrade=self.auto_hatch_upgrade.isChecked(),
             )
             config.validate()
+            egg_quantities = dict(
+                self.misc_item_quantities.get(
+                    config.item_id, {"bag": 0, "store": 0}
+                )
+            )
+            available_eggs = int(egg_quantities.get("bag", 0)) + int(
+                egg_quantities.get("store", 0)
+            )
+            if available_eggs < config.count:
+                raise ValueError(
+                    f"精灵蛋数量不足：需要{config.count}，当前合计"
+                    f"{available_eggs}；请刷新后重试"
+                )
         except ValueError as exc:
             self._show_error("输入有误", exc)
             return
@@ -2111,7 +2169,9 @@ class PetRespecApp(QMainWindow):
 
         def work() -> None:
             result = error = state = refresh_error = None
-            runner = HatchRunner(self.backend, starting_experience)
+            runner = HatchRunner(
+                self.backend, starting_experience, egg_quantities
+            )
             try:
                 result = runner.run(
                     config, self.stop_event.is_set,
@@ -2119,11 +2179,13 @@ class PetRespecApp(QMainWindow):
                 )
             except Exception as exc:
                 error = exc
-            # 即使中途失败，也读取实际库存，避免界面仍显示消耗前的数据。
+            # 宠物状态仍需刷新；蛋数量由任务本地账本维护，不重复读取道具背包。
             try:
                 state = (
                     self.backend.load_pets(), self.backend.load_storage_pets(),
-                    self.backend.load_item_quantities(), self.backend.load_misc_item_quantities(),
+                    self.backend.load_item_quantities(),
+                    runner.remaining_bag_eggs,
+                    runner.remaining_store_eggs,
                     (
                         result.remaining_experience
                         if result is not None
@@ -3034,7 +3096,20 @@ class PetRespecApp(QMainWindow):
                 stopped_at,
             ) = payload
             if state is not None:
-                self.bag_pets, self.storage_pets, self.item_quantities, self.misc_item_quantities, self.exp_tree_experience = state
+                (
+                    self.bag_pets,
+                    self.storage_pets,
+                    self.item_quantities,
+                    remaining_bag_eggs,
+                    remaining_store_eggs,
+                    self.exp_tree_experience,
+                ) = state
+                self.misc_item_quantities.setdefault(
+                    config.item_id, {"bag": 0, "store": 0}
+                ).update(
+                    bag=remaining_bag_eggs,
+                    store=remaining_store_eggs,
+                )
                 self.selected_pet = None
                 self.selected_pet_location = None
                 self._render_pet_list()
@@ -3296,36 +3371,10 @@ class PetRespecApp(QMainWindow):
                 f"**战斗面板：** {self._format_fields(pet, DERIVED_FIELDS)}",
             )
         )
-        try:
-            server = "active" if self.backend.server >= 11 else "normal"
-            basis = find_pet_basis(species, server)
-            points = default_prediction_points(pet, int(pet["attr_point_applied"]))
-            prediction = predict_pet(pet, basis, points, int(pet["grow_value"]))
-            candidate = prediction.candidates[0]
-            base_text = "；".join(
-                f"{label} {value:g}（{wave:+g}）"
-                for (key, label), value, wave in zip(BASE_FIELDS, candidate.base, candidate.base_wave)
-            )
-            content_lines.append(
-                f"**0转基数：** {base_text}"
-                f"\n\n（共 {prediction.candidate_count} 套候选，展示权重最高结果）"
-            )
-            ten_turn = candidate.scenarios[2]
-            ten_turn_efforts = "；".join(
-                f"{label} {value}"
-                for (_key, label), value in zip(BASE_FIELDS, ten_turn.efforts)
-            )
-            ten_turn_battle = "；".join(
-                f"{label} {value}"
-                for (_key, label), value in zip(DERIVED_FIELDS, ten_turn.battle)
-            )
-            content_lines.append(
-                "**10转99级预测：**"
-                f"\n\n基础五项：{ten_turn_efforts}"
-                f"\n\n战斗面板：{ten_turn_battle}"
-            )
-        except (KeyError, LookupError, OSError, TypeError, ValueError) as exc:
-            content_lines.append(f"**0转基数：** 计算失败：{exc}")
+        server = "active" if self.backend.server >= 11 else "normal"
+        content_lines.extend(
+            build_pet_prediction_notification_lines(pet, species, server)
+        )
         return title, "\n\n".join(content_lines)
 
     def _send_wash_notification(
@@ -3397,11 +3446,18 @@ class PetRespecApp(QMainWindow):
                 None,
             )
             if pet is not None:
+                species = self.backend.pet_type_name(int(pet["type_id"]))
                 content_lines.extend(
                     (
                         f"**成长：** {pet['grow_value']}",
                         f"**基础五项：** {self._format_fields(pet, BASE_FIELDS)}",
                         f"**战斗面板：** {self._format_fields(pet, DERIVED_FIELDS)}",
+                    )
+                )
+                server = "active" if self.backend.server >= 11 else "normal"
+                content_lines.extend(
+                    build_pet_prediction_notification_lines(
+                        pet, species, server
                     )
                 )
         return title, "\n\n".join(content_lines)

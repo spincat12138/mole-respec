@@ -1,10 +1,14 @@
 import json
 import unittest
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest import mock
 
 from gui import build_wash_notification_metadata
-from gui_qt import build_hatch_notification_metadata
+from gui_qt import (
+    build_hatch_notification_metadata,
+    build_pet_prediction_notification_lines,
+)
 from pushplus import send_pushplus
 
 
@@ -18,6 +22,41 @@ class FakeResponse:
 
 
 class PushPlusTests(unittest.TestCase):
+    def test_shared_pet_prediction_notification_includes_basis_and_1099(self):
+        pet = {"attr_point_applied": 12, "grow_value": 100}
+        ten_turn = SimpleNamespace(
+            efforts=(101, 102, 103, 104, 105),
+            battle=(201, 202, 203, 204, 205),
+        )
+        candidate = SimpleNamespace(
+            base=(10, 20, 30, 40, 50),
+            base_wave=(1, -2, 0, 3, -4),
+            scenarios=(None, None, ten_turn),
+        )
+        prediction = SimpleNamespace(
+            candidates=(candidate,), candidate_count=2
+        )
+        basis = object()
+        with mock.patch("gui_qt.find_pet_basis", return_value=basis) as find, mock.patch(
+            "gui_qt.default_prediction_points", return_value=(1, 2, 3, 4, 2)
+        ) as points, mock.patch(
+            "gui_qt.predict_pet", return_value=prediction
+        ) as predict:
+            lines = build_pet_prediction_notification_lines(
+                pet, "测试宠物", "active"
+            )
+        find.assert_called_once_with("测试宠物", "active")
+        points.assert_called_once_with(pet, 12)
+        predict.assert_called_once_with(
+            pet, basis, (1, 2, 3, 4, 2), 100
+        )
+        self.assertIn("**0转基数：**", lines[0])
+        self.assertIn("体力 10（+1）", lines[0])
+        self.assertIn("共 2 套候选", lines[0])
+        self.assertIn("**10转99级预测：**", lines[1])
+        self.assertIn("基础五项：体力 101", lines[1])
+        self.assertIn("战斗面板：生命 201", lines[1])
+
     def test_hatch_notification_metadata_covers_success_and_end_fields(self):
         started_at = datetime(2026, 11, 29, 8, 9, 10, 123000)
         stopped_at = datetime(2026, 11, 29, 8, 10, 11, 456000)
