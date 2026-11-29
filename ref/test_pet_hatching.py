@@ -1,0 +1,416 @@
+import struct
+import unittest
+from unittest import mock
+
+from pet_hatching import (
+    HatchConfig,
+    HatchRunner,
+    LEVEL_5_EXPERIENCE,
+    LEVEL_13_EXPERIENCE,
+    egg_species_name,
+)
+from protocol_backend import ProtocolBackend
+
+
+def make_pet(pet_id, level=1, **fields):
+    return dict(
+        pet_id=pet_id, level=level, reincarnation_degree=0,
+        nick=f"宠物{pet_id}", grow_value=100,
+        physique=10, strength=10, endurance=10, quick=10, intelligence=10,
+        hp_max=100, attack=40, defense=20, speed=30, mp_max=50,
+        **fields,
+    )
+
+
+class HatchFake:
+    def __init__(self, experience=1000000):
+        self.bag = [make_pet(99, 60)]
+        self.store = []
+        self.experience = experience
+        self.exp_reads = 0
+        self.books = []
+        self.opened = 0
+        self.collisions = []
+        self.allocations = []
+        self.records = []
+        self.fail_store = False
+        self.reverse_reads = False
+        self.bad_upgrade = False
+
+    def load_pets(self):
+        pets = self.bag[::-1] if self.reverse_reads and self.allocations else self.bag
+        return [dict(pet) for pet in pets]
+
+    def load_storage_pets(self):
+        return [dict(pet) for pet in self.store]
+
+    def move_pet_to_store(self, pet):
+        if not self.fail_store:
+            self.store.append(dict(pet))
+            self.bag = [p for p in self.bag if p["pet_id"] != pet["pet_id"]]
+
+    def load_exp_tree_experience(self):
+        self.exp_reads += 1
+        return self.experience
+
+    def use_experience_books(self, count):
+        self.books.append(count)
+        self.experience += count * 99999
+
+    def open_stored_pet_eggs(self, item_id, count):
+        self.bag.extend(make_pet(i) for i in range(self.opened + 1, self.opened + count + 1))
+        self.opened += count
+
+    def add_hatch_experience(self, pet_id, experience):
+        self.allocations.append((pet_id, experience))
+        self.experience -= experience
+        target_level = 5 if experience == LEVEL_5_EXPERIENCE else 13
+        for pet in self.bag:
+            if pet["pet_id"] == pet_id:
+                pet["level"] = target_level - 1 if self.bad_upgrade else target_level
+                if target_level == 13:
+                    pet["attack"] = 80
+
+    def collide_pets(self, first, second):
+        self.collisions.append((first, second))
+        self.store = [pet for pet in self.store if pet["pet_id"] not in (first, second)]
+
+    def record_hatch_result(self, pet):
+        self.records.append(dict(pet))
+
+
+class HatchingTests(unittest.TestCase):
+    def run_hatch(self, backend, targets=(0, 90, 0, 0, 0), count=6, books=False, stop=lambda: False, callback=lambda p: None, mode="derived", growth=0, upgrade=True):
+        return HatchRunner(backend).run(
+            HatchConfig(
+                310001,
+                count,
+                targets,
+                books,
+                mode,
+                growth,
+                upgrade,
+            ),
+            stop,
+            callback,
+        )
+
+    def test_only_hatched_pets_are_collided_and_original_pet_is_preserved(self):
+        backend = HatchFake()
+        result = self.run_hatch(backend)
+        self.assertEqual(result.reason, "limit")
+        self.assertEqual(backend.collisions, [(1, 2), (3, 4), (5, 6)])
+        self.assertEqual([pet["pet_id"] for pet in backend.store], [99])
+        self.assertEqual(backend.bag, [])
+        self.assertEqual(backend.allocations, [(i, 28561) for i in range(1, 7)])
+        self.assertTrue(all(p["level"] == 1 for p in backend.records))
+
+    def test_level_thirteen_match_keeps_one_pet_and_cleans_up_the_rest(self):
+        backend = HatchFake()
+        progress = []
+        result = self.run_hatch(backend, targets=(0, 80, 20, 30, 50), count=12, callback=progress.append)
+        self.assertEqual(result.reason, "target")
+        self.assertEqual(backend.opened, 6)
+        self.assertEqual(result.reached_ids, (1,))
+        self.assertEqual(backend.collisions, [(2, 3), (4, 5)])
+        self.assertEqual([pet["pet_id"] for pet in backend.bag], [1])
+        self.assertEqual({pet["pet_id"] for pet in backend.store}, {6, 99})
+        self.assertEqual(progress[-1].level_one[0]["attack"], 40)
+        self.assertEqual(progress[-1].level_thirteen[0]["attack"], 80)
+        self.assertEqual(progress[-1].reached_ids, (1,))
+        self.assertEqual(progress[-1].completed, 6)
+
+    def test_defense_and_magic_are_upper_bounds(self):
+        for targets in ((0, 0, 19, 0, 0), (0, 0, 0, 0, 49)):
+            with self.subTest(targets=targets):
+                backend = HatchFake()
+                self.assertEqual(self.run_hatch(backend, targets=targets).reason, "limit")
+
+    def test_base_endurance_and_intelligence_are_upper_bounds(self):
+        backend = HatchFake()
+        self.assertEqual(
+            self.run_hatch(backend, targets=(10, 10, 9, 10, 10), mode="base").reason,
+            "limit",
+        )
+
+    def test_growth_target_is_an_additional_lower_bound(self):
+        backend = HatchFake()
+        result = self.run_hatch(
+            backend,
+            targets=(0, 80, 20, 30, 50),
+            count=1,
+            growth=101,
+        )
+        self.assertEqual(result.reason, "limit")
+
+        backend = HatchFake()
+        result = self.run_hatch(
+            backend,
+            targets=(0, 80, 20, 30, 50),
+            count=1,
+            growth=100,
+        )
+        self.assertEqual(result.reason, "target")
+        self.assertEqual([pet["pet_id"] for pet in backend.bag], [1])
+
+    def test_level_one_match_upgrades_only_collision_pets_to_level_five(self):
+        backend = HatchFake(experience=6 * LEVEL_5_EXPERIENCE)
+        progress = []
+        runner = HatchRunner(backend)
+        result = runner.run(
+            HatchConfig(
+                310001,
+                6,
+                (0, 40, 20, 30, 50),
+                auto_books=False,
+                mode="derived",
+                growth_target=100,
+                auto_upgrade=False,
+            ),
+            lambda: False,
+            progress.append,
+        )
+        self.assertEqual(result.reason, "target")
+        self.assertEqual(result.remaining_experience, LEVEL_5_EXPERIENCE)
+        self.assertEqual(backend.exp_reads, 1)
+        self.assertEqual(backend.books, [])
+        self.assertEqual(
+            backend.allocations,
+            [(pet_id, LEVEL_5_EXPERIENCE) for pet_id in range(2, 7)],
+        )
+        self.assertEqual(backend.collisions, [(2, 3), (4, 5)])
+        self.assertEqual([pet["pet_id"] for pet in backend.bag], [1])
+        self.assertEqual(backend.bag[0]["level"], 1)
+        stored_by_id = {pet["pet_id"]: pet for pet in backend.store}
+        self.assertEqual(stored_by_id[6]["level"], 5)
+        self.assertEqual(progress[-1].comparison_level, 1)
+        self.assertEqual(len(progress[-1].level_one), 6)
+        self.assertEqual(progress[-1].level_thirteen, ())
+
+    def test_level_one_miss_upgrades_full_batch_to_level_five_before_collision(self):
+        backend = HatchFake(experience=3 * LEVEL_5_EXPERIENCE)
+        result = self.run_hatch(
+            backend,
+            targets=(0, 41, 0, 0, 0),
+            count=3,
+            upgrade=False,
+        )
+        self.assertEqual(result.reason, "limit")
+        self.assertEqual(
+            backend.allocations,
+            [(pet_id, LEVEL_5_EXPERIENCE) for pet_id in range(1, 4)],
+        )
+        self.assertEqual(backend.collisions, [(1, 2)])
+        stored_by_id = {pet["pet_id"]: pet for pet in backend.store}
+        self.assertEqual(stored_by_id[3]["level"], 5)
+
+    def test_egg_species_names_support_regular_premium_and_aliases(self):
+        self.assertEqual(egg_species_name("草莓蜂精灵蛋"), "草莓蜂")
+        self.assertEqual(egg_species_name("草莓蜂精品蛋"), "草莓蜂")
+        self.assertEqual(egg_species_name("白魅箱精灵蛋"), "白魅鬼脸箱")
+        self.assertEqual(egg_species_name("卡西卡精灵蛋"), "王冠卡西卡")
+
+    def test_exact_batch_experience_needs_no_books(self):
+        backend = HatchFake(6 * LEVEL_13_EXPERIENCE)
+        self.run_hatch(backend, books=True)
+        self.assertEqual(backend.experience, 0)
+        self.assertEqual(backend.books, [])
+
+    def test_insufficient_experience_stops_before_opening(self):
+        backend = HatchFake(171365)
+        with self.assertRaisesRegex(ValueError, "经验树经验不足"):
+            self.run_hatch(backend)
+        self.assertEqual(backend.opened, 0)
+
+    def test_experience_is_read_once_and_books_are_used_upfront(self):
+        backend = HatchFake(0)
+        result = self.run_hatch(backend, count=12, books=True)
+        self.assertEqual(result.opened, 12)
+        self.assertEqual(backend.exp_reads, 1)
+        self.assertEqual(backend.books, [4])
+        self.assertEqual(backend.experience, 4 * 99999 - 12 * 28561)
+        self.assertEqual(result.remaining_experience, backend.experience)
+
+    def test_final_odd_batch_keeps_extra_pet_in_storage(self):
+        backend = HatchFake()
+        result = self.run_hatch(backend, count=11)
+        self.assertEqual(result.reason, "limit")
+        self.assertEqual(result.opened, 11)
+        self.assertEqual(
+            backend.collisions,
+            [(1, 2), (3, 4), (5, 6), (7, 8), (9, 10)],
+        )
+        self.assertEqual(
+            {pet["pet_id"] for pet in backend.store},
+            {11, 99},
+        )
+
+    def test_single_pet_final_batch_is_stored_without_collision(self):
+        backend = HatchFake()
+        result = self.run_hatch(backend, count=1)
+        self.assertEqual(result.opened, 1)
+        self.assertEqual(backend.collisions, [])
+        self.assertEqual(
+            {pet["pet_id"] for pet in backend.store},
+            {1, 99},
+        )
+
+    def test_failed_book_use_does_not_open_eggs(self):
+        backend = HatchFake(0)
+        def fail_books(_count):
+            raise RuntimeError("经验书使用失败")
+        backend.use_experience_books = fail_books
+        with self.assertRaisesRegex(RuntimeError, "经验书使用失败"):
+            self.run_hatch(backend, books=True)
+        self.assertEqual(backend.opened, 0)
+
+    def test_failed_preparation_never_opens_eggs(self):
+        backend = HatchFake()
+        backend.fail_store = True
+        with self.assertRaisesRegex(RuntimeError, "未全部存入仓库"):
+            self.run_hatch(backend)
+        self.assertEqual(backend.opened, 0)
+
+    def test_wrong_level_never_collides(self):
+        backend = HatchFake()
+        backend.bad_upgrade = True
+        with self.assertRaisesRegex(RuntimeError, "未全部达到0转13级"):
+            self.run_hatch(backend)
+        self.assertEqual(backend.collisions, [])
+
+    def test_card_pairing_uses_id_even_when_server_reorders_pets(self):
+        backend = HatchFake()
+        backend.reverse_reads = True
+        progress = []
+        self.run_hatch(backend, callback=progress.append)
+        final = progress[-1]
+        self.assertEqual([p["pet_id"] for p in final.level_one], [p["pet_id"] for p in final.level_thirteen])
+
+    def test_stop_after_opening_keeps_pets_without_upgrade_or_collision(self):
+        backend = HatchFake()
+        result = self.run_hatch(backend, stop=lambda: backend.opened > 0)
+        self.assertEqual(result.reason, "stopped")
+        self.assertEqual(len(backend.bag), 6)
+        self.assertEqual(backend.allocations, [])
+        self.assertEqual(backend.collisions, [])
+
+    def test_stop_between_collisions_prevents_more_consumption(self):
+        backend = HatchFake()
+        result = self.run_hatch(backend, stop=lambda: len(backend.collisions) > 0)
+        self.assertEqual(result.reason, "stopped")
+        self.assertEqual(backend.collisions, [(1, 2)])
+        self.assertEqual({p["pet_id"] for p in backend.store}, {3, 4, 5, 6, 99})
+
+    def test_changed_pet_ids_never_reach_collision(self):
+        backend = HatchFake()
+        real_load = backend.load_pets
+
+        def changed_load():
+            pets = real_load()
+            if len(backend.allocations) == 6:
+                pets[0]["pet_id"] = 900
+            return pets
+
+        backend.load_pets = changed_load
+        with self.assertRaisesRegex(RuntimeError, "宠物ID不一致"):
+            self.run_hatch(backend)
+        self.assertEqual(backend.collisions, [])
+
+    def test_extra_pet_after_hatching_stops_before_upgrading(self):
+        backend = HatchFake()
+        real_open = backend.open_stored_pet_eggs
+
+        def extra_pet(item_id, count):
+            real_open(item_id, count)
+            backend.bag.append(make_pet(900))
+
+        backend.open_stored_pet_eggs = extra_pet
+        with self.assertRaisesRegex(RuntimeError, "不是本批预期的6只"):
+            self.run_hatch(backend)
+        self.assertEqual(backend.allocations, [])
+        self.assertEqual(backend.collisions, [])
+
+    def test_invalid_batch_count_and_empty_targets_never_mutate(self):
+        backend = HatchFake()
+        for count, targets in ((0, (1, 0, 0, 0, 0)), (6, (0, 0, 0, 0, 0))):
+            with self.assertRaises(ValueError):
+                self.run_hatch(backend, count=count, targets=targets)
+        self.assertEqual(backend.bag[0]["pet_id"], 99)
+        self.assertEqual(backend.store, [])
+
+
+class HatchingProtocolTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.moer = ProtocolBackend._load_moer()
+
+    def response(self, command, payload=b"", error=0):
+        packet = bytearray(self.moer._build_tmf_request([0, 0, 0, 1], command, payload))
+        struct.pack_into(">I", packet, 14, error)
+        return bytes(packet)
+
+    def test_collision_packet_and_success_verification(self):
+        sock = object()
+        uid = [0, 0, 0, 1]
+        with mock.patch.object(self.moer, "_send_tmf_request", return_value=self.response(1615)) as send, mock.patch.object(self.moer, "_get_pet_store", return_value={"pets": []}):
+            self.moer._collide_pets(sock, uid, 7, 8)
+        send.assert_called_once_with(sock, uid, 1615, struct.pack(">III", 7, 8, 0))
+
+    def test_collision_error_is_not_retried(self):
+        with mock.patch.object(self.moer, "_send_tmf_request", return_value=self.response(1615, error=9)) as send:
+            with self.assertRaisesRegex(RuntimeError, "错误码9"):
+                self.moer._collide_pets(object(), [0, 0, 0, 1], 7, 8)
+        self.assertEqual(send.call_count, 1)
+
+    def test_collision_requires_parents_to_disappear(self):
+        with mock.patch.object(self.moer, "_send_tmf_request", return_value=self.response(1615)), mock.patch.object(self.moer, "_get_pet_store", return_value={"pets": [{"pet_id": 7}]}):
+            with self.assertRaisesRegex(RuntimeError, "原宠物仍在仓库"):
+                self.moer._collide_pets(object(), [0, 0, 0, 1], 7, 8)
+
+    def test_total_egg_shortage_never_opens_eggs(self):
+        item_id = self.moer._PET_EGG_ITEMS[0][0]
+        with mock.patch.object(self.moer, "_get_prop_bag_info", return_value=([], 0)), mock.patch.object(self.moer, "_get_prop_store_info", return_value=([{"item_id": item_id, "quantity": 5}], 1)), mock.patch.object(self.moer, "_open_pet_eggs") as open_eggs:
+            with self.assertRaisesRegex(ValueError, "精灵蛋数量不足"):
+                self.moer._open_stored_pet_eggs(object(), [0, 0, 0, 1], item_id, 6)
+        open_eggs.assert_not_called()
+
+    def test_unconfirmed_fetch_never_opens_eggs(self):
+        item_id = self.moer._PET_EGG_ITEMS[0][0]
+        with mock.patch.object(self.moer, "_get_prop_store_info", return_value=([{"item_id": item_id, "quantity": 6}], 1)), mock.patch.object(self.moer, "_get_prop_bag_info", return_value=([], 0)), mock.patch.object(self.moer, "_fetch_item_from_store"), mock.patch.object(self.moer, "_open_pet_eggs") as open_eggs:
+            with self.assertRaisesRegex(RuntimeError, "补充蛋后的背包数量"):
+                self.moer._open_stored_pet_eggs(object(), [0, 0, 0, 1], item_id, 6)
+        open_eggs.assert_not_called()
+
+    def test_fetches_only_the_shortage_when_bag_has_eggs(self):
+        item_id = self.moer._PET_EGG_ITEMS[0][0]
+        sock, uid = object(), [0, 0, 0, 1]
+        bag_reads = [([{"item_id": item_id, "quantity": count}], 1) for count in (3, 6)]
+        with mock.patch.object(self.moer, "_get_prop_store_info", return_value=([{"item_id": item_id, "quantity": 3}], 1)), mock.patch.object(self.moer, "_get_prop_bag_info", side_effect=bag_reads), mock.patch.object(self.moer, "_fetch_item_from_store") as fetch, mock.patch.object(self.moer, "_open_pet_eggs") as open_eggs:
+            self.moer._open_stored_pet_eggs(sock, uid, item_id, 6)
+        fetch.assert_called_once_with(sock, uid, item_id, 3)
+        open_eggs.assert_called_once_with(sock, uid, item_id, 6)
+
+    def test_bag_eggs_are_used_without_fetching_storage(self):
+        item_id = self.moer._PET_EGG_ITEMS[0][0]
+        sock, uid = object(), [0, 0, 0, 1]
+        with mock.patch.object(self.moer, "_get_prop_bag_info", return_value=([{"item_id": item_id, "quantity": 8}], 1)), mock.patch.object(self.moer, "_get_prop_store_info", return_value=([{"item_id": item_id, "quantity": 9}], 1)), mock.patch.object(self.moer, "_fetch_item_from_store") as fetch, mock.patch.object(self.moer, "_open_pet_eggs") as open_eggs:
+            self.moer._open_stored_pet_eggs(sock, uid, item_id, 6)
+        fetch.assert_not_called()
+        open_eggs.assert_called_once_with(sock, uid, item_id, 6)
+
+    def test_hatch_upgrade_auto_allocates_free_points(self):
+        backend = ProtocolBackend()
+        backend._game_socket = object()
+        backend._uid_bytes = [0, 0, 0, 1]
+        pet = dict(make_pet(7), pet_id_bytes=bytes([0, 0, 0, 7]))
+        with mock.patch.object(self.moer, "_get_bag_pet_by_id", return_value=pet), mock.patch.object(self.moer, "_get_exp_tree_experience") as load_experience, mock.patch.object(self.moer, "_send_pet_experience") as send, mock.patch.object(self.moer, "_auto_allocate_pet_attr_points") as auto:
+            backend.add_hatch_experience(7, 28561)
+        load_experience.assert_not_called()
+        send.assert_called_once_with(backend._game_socket, backend._uid_bytes, pet["pet_id_bytes"], 28561)
+        auto.assert_called_once_with(
+            backend._game_socket, backend._uid_bytes, pet["pet_id_bytes"]
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

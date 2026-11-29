@@ -603,8 +603,11 @@ def _auto_allocate_pet_attr_points(s, str2, pet_id_bytes):
     s.send(packet)
 
 
-def _require_exp_tree_experience(s, str2, required):
-    available = _get_exp_tree_experience(s, str2)
+def _require_available_experience(available, required):
+    if not isinstance(available, int) or isinstance(available, bool):
+        raise ValueError('本地经验树经验必须是非负整数')
+    if available < 0:
+        raise ValueError('本地经验树经验必须是非负整数')
     if required > available:
         raise ValueError(
             '经验树经验不足：需要%d，当前剩余%d' % (required, available))
@@ -633,22 +636,24 @@ def _pet_rebirth_stage_experience(pet):
     return stages
 
 
-def _allocate_pet_experience(s, str2, pet_id, experience):
+def _allocate_pet_experience(
+        s, str2, pet_id, experience, available_experience):
     _validate_pet_experience(experience)
     pet = _get_bag_pet_by_id(s, str2, pet_id)
-    _require_exp_tree_experience(s, str2, experience)
+    _require_available_experience(available_experience, experience)
     _send_pet_experience(s, str2, pet['pet_id_bytes'], experience)
     _auto_allocate_pet_attr_points(s, str2, pet['pet_id_bytes'])
 
 
-def _allocate_all_pet_experience(s, str2, pet_id):
+def _allocate_all_pet_experience(
+        s, str2, pet_id, available_experience):
     """向指定宠物分配经验树全部经验，达标时自动转生。"""
     pet = _get_bag_pet_by_id(s, str2, pet_id)
     stage_experience = _pet_rebirth_stage_experience(pet)
     required_to_max = sum(required for _stage, required in stage_experience)
     if required_to_max <= 0:
         raise ValueError('所选宠物已达到10转99级')
-    available = _get_exp_tree_experience(s, str2)
+    available = _require_available_experience(available_experience, 1)
     if available <= 0:
         raise ValueError('经验树没有可分配经验')
     experience = min(available, required_to_max)
@@ -671,35 +676,40 @@ def _allocate_all_pet_experience(s, str2, pet_id):
     return experience
 
 
-def _upgrade_pet_to_zero_99(s, str2, pet_id):
+def _upgrade_pet_to_zero_99(
+        s, str2, pet_id, available_experience):
     pet = _get_bag_pet_by_id(s, str2, pet_id)
     if pet['reincarnation_degree'] != 0:
         raise ValueError('一键升级0转99级仅适用于0转宠物')
     required = max(0, _ZERO_99_TARGET_EXP - pet['experience'])
     if required == 0 or pet['level'] >= 99:
         raise ValueError('所选宠物已达到0转99级')
-    _require_exp_tree_experience(s, str2, required)
+    _require_available_experience(available_experience, required)
     _send_pet_experience(s, str2, pet['pet_id_bytes'], required)
     _auto_allocate_pet_attr_points(s, str2, pet['pet_id_bytes'])
+    return required
 
 
-def _upgrade_pet_to_ten_99(s, str2, pet_id):
+def _upgrade_pet_to_ten_99(
+        s, str2, pet_id, available_experience):
     pet = _get_bag_pet_by_id(s, str2, pet_id)
     rebirth = pet['reincarnation_degree']
     stage_experience = _pet_rebirth_stage_experience(pet)
     required = sum(experience for _stage, experience in stage_experience)
     if required == 0 or (rebirth == 10 and pet['level'] >= 99):
         raise ValueError('所选宠物已达到10转99级')
-    _require_exp_tree_experience(s, str2, required)
+    _require_available_experience(available_experience, required)
 
     for stage, experience in stage_experience:
         _send_pet_experience(s, str2, pet['pet_id_bytes'], experience)
         if stage < 10:
             zs(pet['pet_id_bytes'], str2, s)
     _auto_allocate_pet_attr_points(s, str2, pet['pet_id_bytes'])
+    return required
 
 
-def _upgrade_pet_to_ten_99_with_books(s, str2, pet_id):
+def _upgrade_pet_to_ten_99_with_books(
+        s, str2, pet_id, available_experience):
     """补足经验树缺口后，将指定宠物升至10转99级。"""
     pet = _get_bag_pet_by_id(s, str2, pet_id)
     stage_experience = _pet_rebirth_stage_experience(pet)
@@ -707,7 +717,7 @@ def _upgrade_pet_to_ten_99_with_books(s, str2, pet_id):
     if required <= 0:
         raise ValueError('所选宠物已达到10转99级')
 
-    available_experience = _get_exp_tree_experience(s, str2)
+    _require_available_experience(available_experience, 0)
     deficit = max(0, required - available_experience)
     book_count = (
         deficit + _EXPERIENCE_PER_BOOK - 1
@@ -715,8 +725,13 @@ def _upgrade_pet_to_ten_99_with_books(s, str2, pet_id):
     if book_count > 0:
         openbook(s, str2, book_count)
 
-    _upgrade_pet_to_ten_99(s, str2, pet_id)
-    return book_count
+    _upgrade_pet_to_ten_99(
+        s,
+        str2,
+        pet_id,
+        available_experience + book_count * _EXPERIENCE_PER_BOOK,
+    )
+    return book_count, required
 
 
 def zs(pet, uid, s):
@@ -1364,6 +1379,49 @@ def _open_pet_eggs(s, str2, item_id, quantity):
         if (index + 1) % 6 == 0 and index + 1 < quantity:
             time.sleep(1)
     time.sleep(1)
+
+
+def _open_stored_pet_eggs(s, str2, item_id, quantity):
+    """开蛋任务优先使用背包中的蛋，不足部分再从仓库补齐。"""
+    if item_id not in {egg_id for egg_id, _name in _PET_EGG_ITEMS}:
+        raise ValueError('所选物品不是已知的精灵蛋')
+    if type(quantity) is not int or quantity not in range(1, 7):
+        raise ValueError('单批开蛋数量必须为1到6')
+    bag, _ = _get_prop_bag_info(s, str2)
+    store, _ = _get_prop_store_info(s, str2)
+    bag_quantity = sum(
+        item['quantity'] for item in bag if item['item_id'] == item_id)
+    store_quantity = sum(
+        item['quantity'] for item in store if item['item_id'] == item_id)
+    if bag_quantity + store_quantity < quantity:
+        raise ValueError(
+            '精灵蛋数量不足：需要%d，背包%d，仓库%d，合计%d' %
+            (quantity, bag_quantity, store_quantity,
+             bag_quantity + store_quantity))
+    fetch_quantity = max(0, quantity - bag_quantity)
+    if fetch_quantity:
+        _fetch_item_from_store(s, str2, item_id, fetch_quantity)
+        bag, _ = _get_prop_bag_info(s, str2)
+        after = sum(
+            item['quantity'] for item in bag if item['item_id'] == item_id)
+        if after != bag_quantity + fetch_quantity:
+            raise RuntimeError(
+                '从仓库补充蛋后的背包数量不符合预期，已停止开蛋')
+    _open_pet_eggs(s, str2, item_id, quantity)
+
+
+def _collide_pets(s, str2, first_id, second_id):
+    """按 pengdan 的1615协议碰蛋；明确校验回包，不重试消耗操作。"""
+    for pet_id in (first_id, second_id):
+        if type(pet_id) is not int or not 0 < pet_id <= 0xFFFFFFFF:
+            raise ValueError('碰蛋宠物ID必须是uint32正整数')
+    if first_id == second_id:
+        raise ValueError('碰蛋必须选择两只不同的宠物')
+    response = _send_tmf_request(s, str2, 1615, struct.pack('>III', first_id, second_id, 0))
+    _parse_tmf_response_payload(response, 1615)
+    remaining = {pet['pet_id'] for pet in _get_pet_store(s, str2)['pets']}
+    if first_id in remaining or second_id in remaining:
+        raise RuntimeError('碰蛋后原宠物仍在仓库，已停止，请刷新检查')
 
 
 def _change_pet_status(s, str2, pet, status):

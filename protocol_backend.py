@@ -6,6 +6,7 @@ import hashlib
 import importlib
 import socket
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import Mapping
@@ -15,6 +16,7 @@ from pet_respec import is_pet_washable
 
 GIANT_ROCK_FRAGMENT_ID = 290011
 EXPERIENCE_BOOK_ID = 350050
+EXPERIENCE_PER_BOOK = 99999
 MISC_ITEM_IDS = (GIANT_ROCK_FRAGMENT_ID, EXPERIENCE_BOOK_ID)
 PET_NICKNAME_MAX_BYTES = 16
 PET_SKILL_TRAINER_NPC_IDS = {1: 1201, 8: 1208}
@@ -33,6 +35,21 @@ PET_SKILL_OPTIONS = (
 _PET_SKILL_LEVELS = {
     skill_id: level for _name, skill_id, level in PET_SKILL_OPTIONS
 }
+
+
+@dataclass(frozen=True)
+class ExperienceMutation:
+    consumed: int = 0
+    added: int = 0
+    books_used: int = 0
+
+    def apply(self, current: int) -> int:
+        if not isinstance(current, int) or isinstance(current, bool) or current < 0:
+            raise ValueError("本地经验树经验必须是非负整数")
+        updated = current + self.added - self.consumed
+        if updated < 0:
+            raise ValueError("本地经验树经验不足")
+        return updated
 
 
 def validate_pet_nickname(name: str) -> str:
@@ -220,9 +237,11 @@ class ProtocolBackend:
         game_socket, uid_bytes = self._session()
         bag_items, _ = self._moer._get_prop_bag_info(game_socket, uid_bytes)
         store_items, _ = self._moer._get_prop_store_info(game_socket, uid_bytes)
+        tracked_ids = set(MISC_ITEM_IDS)
+        tracked_ids.update(item_id for item_id, _name in self.pet_egg_items)
         quantities = {
             item_id: {"bag": 0, "store": 0}
-            for item_id in MISC_ITEM_IDS
+            for item_id in tracked_ids
         }
         for location, items in (("bag", bag_items), ("store", store_items)):
             for item in items:
@@ -236,44 +255,87 @@ class ProtocolBackend:
         game_socket, uid_bytes = self._session()
         self._moer.exchangelb(game_socket, uid_bytes, 3, count)
 
-    def use_experience_books(self, count: int) -> None:
+    def use_experience_books(self, count: int) -> ExperienceMutation:
         self._validate_positive_count(count)
         game_socket, uid_bytes = self._session()
         self._moer.openbook(game_socket, uid_bytes, count)
+        return ExperienceMutation(
+            added=count * EXPERIENCE_PER_BOOK,
+            books_used=count,
+        )
 
     def load_exp_tree_experience(self) -> int:
         game_socket, uid_bytes = self._session()
         return int(self._moer._get_exp_tree_experience(game_socket, uid_bytes))
 
-    def allocate_pet_experience(self, pet_id: int, experience: int) -> None:
+    def allocate_pet_experience(
+        self,
+        pet_id: int,
+        experience: int,
+        available_experience: int,
+    ) -> ExperienceMutation:
         self._validate_positive_count(experience)
         game_socket, uid_bytes = self._session()
         self._moer._allocate_pet_experience(
-            game_socket, uid_bytes, int(pet_id), experience
+            game_socket,
+            uid_bytes,
+            int(pet_id),
+            experience,
+            available_experience,
         )
+        return ExperienceMutation(consumed=experience)
 
-    def allocate_all_pet_experience(self, pet_id: int) -> int:
+    def allocate_all_pet_experience(
+        self,
+        pet_id: int,
+        available_experience: int,
+    ) -> ExperienceMutation:
         game_socket, uid_bytes = self._session()
-        return int(
+        consumed = int(
             self._moer._allocate_all_pet_experience(
-                game_socket, uid_bytes, int(pet_id)
+                game_socket, uid_bytes, int(pet_id), available_experience
             )
         )
+        return ExperienceMutation(consumed=consumed)
 
-    def upgrade_pet_to_zero_99(self, pet_id: int) -> None:
+    def upgrade_pet_to_zero_99(
+        self,
+        pet_id: int,
+        available_experience: int,
+    ) -> ExperienceMutation:
         game_socket, uid_bytes = self._session()
-        self._moer._upgrade_pet_to_zero_99(game_socket, uid_bytes, int(pet_id))
+        consumed = self._moer._upgrade_pet_to_zero_99(
+            game_socket, uid_bytes, int(pet_id), available_experience
+        )
+        return ExperienceMutation(consumed=int(consumed))
 
-    def upgrade_pet_to_ten_99(self, pet_id: int) -> None:
+    def upgrade_pet_to_ten_99(
+        self,
+        pet_id: int,
+        available_experience: int,
+    ) -> ExperienceMutation:
         game_socket, uid_bytes = self._session()
-        self._moer._upgrade_pet_to_ten_99(game_socket, uid_bytes, int(pet_id))
+        consumed = self._moer._upgrade_pet_to_ten_99(
+            game_socket, uid_bytes, int(pet_id), available_experience
+        )
+        return ExperienceMutation(consumed=int(consumed))
 
-    def upgrade_pet_to_ten_99_with_books(self, pet_id: int) -> int:
+    def upgrade_pet_to_ten_99_with_books(
+        self,
+        pet_id: int,
+        available_experience: int,
+    ) -> ExperienceMutation:
         game_socket, uid_bytes = self._session()
-        return int(
-            self._moer._upgrade_pet_to_ten_99_with_books(
-                game_socket, uid_bytes, int(pet_id)
-            )
+        books_used, consumed = self._moer._upgrade_pet_to_ten_99_with_books(
+            game_socket,
+            uid_bytes,
+            int(pet_id),
+            available_experience,
+        )
+        return ExperienceMutation(
+            consumed=int(consumed),
+            added=int(books_used) * EXPERIENCE_PER_BOOK,
+            books_used=int(books_used),
         )
 
     def open_pet_eggs(self, item_id: int, count: int) -> None:
@@ -283,6 +345,31 @@ class ProtocolBackend:
 
     def teleport_to_map(self, map_id: int, x: int, y: int) -> None:
         self._enter_map(map_id, x, y)
+
+    def open_stored_pet_eggs(self, item_id: int, count: int) -> None:
+        game_socket, uid_bytes = self._session()
+        self._moer._open_stored_pet_eggs(game_socket, uid_bytes, item_id, count)
+
+    def add_hatch_experience(self, pet_id: int, experience: int) -> None:
+        self._validate_positive_count(experience)
+        game_socket, uid_bytes = self._session()
+        pet = self._moer._get_bag_pet_by_id(game_socket, uid_bytes, pet_id)
+        if int(pet["level"]) != 1 or int(pet["reincarnation_degree"]) != 0:
+            raise ValueError("开蛋升级只适用于0转1级宠物")
+        self._moer._send_pet_experience(game_socket, uid_bytes, pet["pet_id_bytes"], experience)
+        self._moer._auto_allocate_pet_attr_points(
+            game_socket, uid_bytes, pet["pet_id_bytes"]
+        )
+
+    def collide_pets(self, first_id: int, second_id: int) -> None:
+        game_socket, uid_bytes = self._session()
+        self._moer._collide_pets(game_socket, uid_bytes, first_id, second_id)
+
+    def record_hatch_result(self, pet: Mapping[str, object]) -> None:
+        self._moer._record_pet_result(
+            pet, "开蛋", self.uid, self.server,
+            database_path=self._result_database_path,
+        )
 
     def _enter_map(self, map_id: int, x: int, y: int) -> None:
         for value, label in ((map_id, "地图编号"), (x, "横坐标"), (y, "纵坐标")):

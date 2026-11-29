@@ -1,0 +1,395 @@
+"""Bounded, six-pet hatching batches with verified preparation and cleanup."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable, Mapping, Protocol
+
+from pet_respec import is_target_reached
+
+
+BATCH_SIZE = 6
+LEVEL_5_EXPERIENCE = 625
+LEVEL_13_EXPERIENCE = 28561
+EXPERIENCE_PER_BOOK = 99999
+EGG_SPECIES_ALIASES = {
+    "白魅箱": "白魅鬼脸箱",
+    "黑魅箱": "黑魅鬼脸箱",
+    "卡西卡": "王冠卡西卡",
+    "奇奇帕": "假面奇奇帕",
+}
+
+
+def egg_species_name(egg_name: str) -> str:
+    """Return the pet species represented by an egg item name."""
+    for suffix in ("精灵蛋", "精品蛋"):
+        if egg_name.endswith(suffix):
+            name = egg_name[:-len(suffix)]
+            return EGG_SPECIES_ALIASES.get(name, name)
+    raise ValueError("所选物品不是精灵蛋或精品蛋")
+
+
+@dataclass(frozen=True)
+class HatchConfig:
+    item_id: int
+    count: int
+    targets: tuple[int, ...]
+    auto_books: bool = False
+    mode: str = "derived"
+    growth_target: int = 0
+    auto_upgrade: bool = True
+
+    def validate(self) -> None:
+        if type(self.item_id) is not int or self.item_id <= 0:
+            raise ValueError("请选择有效的蛋编号")
+        if type(self.count) is not int or not 0 < self.count <= 2147483646:
+            raise ValueError("开蛋数量必须是正整数")
+        if len(self.targets) != 5 or any(type(value) is not int or value < 0 for value in self.targets):
+            raise ValueError("预期五项必须是5个非负整数")
+        if type(self.growth_target) is not int or self.growth_target < 0:
+            raise ValueError("预期成长必须是非负整数")
+        if not self.growth_target and not any(self.targets):
+            raise ValueError("请至少填写成长或五项中的一项预期值")
+        if self.mode not in ("base", "derived"):
+            raise ValueError("请选择基础五项或战斗面板")
+
+
+@dataclass(frozen=True)
+class HatchProgress:
+    opened: int
+    message: str
+    level_one: tuple[Mapping[str, object], ...] = ()
+    level_thirteen: tuple[Mapping[str, object], ...] = ()
+    reached_ids: tuple[int, ...] = ()
+    completed: int = 0
+    comparison_level: int = 13
+
+
+@dataclass(frozen=True)
+class HatchResult:
+    reason: str
+    opened: int
+    reached_ids: tuple[int, ...] = ()
+    remaining_experience: int | None = None
+
+
+class HatchBackend(Protocol):
+    def load_pets(self) -> list[dict[str, object]]: ...
+    def load_storage_pets(self) -> list[dict[str, object]]: ...
+    def move_pet_to_store(self, pet: Mapping[str, object]) -> None: ...
+    def load_exp_tree_experience(self) -> int: ...
+    def use_experience_books(self, count: int) -> None: ...
+    def open_stored_pet_eggs(self, item_id: int, count: int) -> None: ...
+    def add_hatch_experience(self, pet_id: int, experience: int) -> None: ...
+    def collide_pets(self, first_id: int, second_id: int) -> None: ...
+    def record_hatch_result(self, pet: Mapping[str, object]) -> None: ...
+
+
+class HatchRunner:
+    def __init__(
+        self,
+        backend: HatchBackend,
+        remaining_experience: int | None = None,
+    ) -> None:
+        self.backend = backend
+        self.remaining_experience = remaining_experience
+
+    def _result(
+        self,
+        reason: str,
+        opened: int,
+        reached_ids: tuple[int, ...] = (),
+    ) -> HatchResult:
+        return HatchResult(
+            reason,
+            opened,
+            reached_ids,
+            self.remaining_experience,
+        )
+
+    def run(
+        self,
+        config: HatchConfig,
+        should_stop: Callable[[], bool],
+        on_progress: Callable[[HatchProgress], None],
+    ) -> HatchResult:
+        config.validate()
+        opened = completed = 0
+        one: tuple[Mapping[str, object], ...] = ()
+        thirteen: tuple[Mapping[str, object], ...] = ()
+        comparison_level = 13 if config.auto_upgrade else 1
+
+        def report(message: str, reached: tuple[int, ...] = ()) -> None:
+            on_progress(
+                HatchProgress(
+                    opened,
+                    message,
+                    one,
+                    thirteen,
+                    reached,
+                    completed,
+                    comparison_level,
+                )
+            )
+
+        if should_stop():
+            return self._result("stopped", opened)
+        report("准备：将背包宠物全部存入仓库")
+        original = self.backend.load_pets()
+        self._store_pets(original, should_stop)
+        if should_stop():
+            return self._result("stopped", opened)
+        if self.backend.load_pets():
+            raise RuntimeError("宠物未全部存入仓库，已停止开蛋")
+        if original:
+            stored_ids = {int(pet["pet_id"]) for pet in self.backend.load_storage_pets()}
+            if not all(int(pet["pet_id"]) in stored_ids for pet in original):
+                raise RuntimeError("仓库未确认收到原背包宠物，已停止开蛋")
+        if config.auto_upgrade:
+            report("读取经验树并按本次开蛋总数准备13级升级经验")
+        else:
+            report("读取经验树并按本次开蛋总数准备5级碰蛋经验")
+        self._prepare_experience(config)
+
+        while opened < config.count:
+            if should_stop():
+                return self._result("stopped", opened)
+            one = thirteen = ()
+            batch_size = min(BATCH_SIZE, config.count - opened)
+            report(f"准备第 {opened // BATCH_SIZE + 1} 批（{batch_size}只）")
+            if should_stop():
+                return self._result("stopped", opened)
+            if self.backend.load_pets():
+                raise RuntimeError("背包出现非本批宠物，已停止开蛋")
+            report(f"准备开启{batch_size}个蛋")
+            self.backend.open_stored_pet_eggs(config.item_id, batch_size)
+            opened += batch_size
+            report(f"{batch_size}个蛋已开启，正在读取1级数据")
+            pets = self.backend.load_pets()
+            one = self._validate_batch(pets, 1, expected_count=batch_size)
+            for pet in one:
+                self.backend.record_hatch_result(pet)
+            report(f"已读取{batch_size}只宠物的1级数据")
+            comparison_pets = one
+            if config.auto_upgrade:
+                upgraded = self._upgrade_pets(
+                    one,
+                    LEVEL_13_EXPERIENCE,
+                    13,
+                    should_stop,
+                    report,
+                )
+                if upgraded is None:
+                    return self._result("stopped", opened)
+                thirteen = upgraded
+                comparison_pets = thirteen
+                report(f"已读取{batch_size}只宠物的13级数据")
+            else:
+                report(f"正在比较{batch_size}只宠物的1级数据")
+            reached = tuple(
+                int(pet["pet_id"]) for pet in comparison_pets
+                if (
+                    not config.growth_target
+                    or int(pet["grow_value"]) >= config.growth_target
+                )
+                and is_target_reached(pet, 3, config.mode, config.targets)
+            )
+            if reached:
+                kept = next(
+                    pet
+                    for pet in comparison_pets
+                    if int(pet["pet_id"]) == reached[0]
+                )
+                kept_id = int(kept["pet_id"])
+                remaining = tuple(
+                    pet
+                    for pet in comparison_pets
+                    if int(pet["pet_id"]) != kept_id
+                )
+                collision_pets = remaining
+                if not config.auto_upgrade:
+                    upgraded = self._upgrade_pets(
+                        remaining,
+                        LEVEL_5_EXPERIENCE,
+                        5,
+                        lambda: False,
+                        lambda message: report(message, (kept_id,)),
+                    )
+                    if upgraded is None:
+                        raise RuntimeError("达标后的5级碰蛋准备被意外中断")
+                    collision_pets = upgraded
+                report(
+                    f"开蛋成功，{kept['nick']}达到预期；正在处理其余宠物",
+                    (kept_id,),
+                )
+                pair_count = self._store_and_collide(
+                    collision_pets,
+                    {kept_id},
+                    lambda: False,
+                    lambda message: report(message, (kept_id,)),
+                )
+                completed = opened
+                if not remaining:
+                    cleanup = "没有其他宠物需要处理"
+                elif len(remaining) % 2:
+                    cleanup = (
+                        f"其余宠物已完成{pair_count}次碰蛋，"
+                        "多出的1只已放入仓库"
+                    )
+                else:
+                    cleanup = f"其余宠物已完成{pair_count}次碰蛋"
+                report(
+                    f"开蛋成功，已保留{kept['nick']}；{cleanup}",
+                    (kept_id,),
+                )
+                return self._result("target", opened, (kept_id,))
+            report("整批未达标，将本批宠物存入仓库后两两碰蛋")
+            if should_stop():
+                return self._result("stopped", opened)
+            collision_pets = comparison_pets
+            if not config.auto_upgrade:
+                upgraded = self._upgrade_pets(
+                    comparison_pets,
+                    LEVEL_5_EXPERIENCE,
+                    5,
+                    should_stop,
+                    report,
+                )
+                if upgraded is None:
+                    return self._result("stopped", opened)
+                collision_pets = upgraded
+            pair_count = self._store_and_collide(
+                collision_pets, set(), should_stop, report
+            )
+            if pair_count is None:
+                return self._result("stopped", opened)
+            completed = opened
+            if batch_size % 2:
+                report(
+                    f"本批{pair_count}次碰蛋已完成，"
+                    "多出的1只宠物已保留在仓库"
+                )
+            else:
+                report(f"本批{pair_count}次碰蛋已完成")
+        return self._result("limit", opened)
+
+    def _prepare_experience(self, config: HatchConfig) -> None:
+        experience_per_pet = (
+            LEVEL_13_EXPERIENCE if config.auto_upgrade else LEVEL_5_EXPERIENCE
+        )
+        required = config.count * experience_per_pet
+        available = self.backend.load_exp_tree_experience()
+        self.remaining_experience = available
+        if available >= required:
+            return
+        if not config.auto_books:
+            raise ValueError(
+                f"经验树经验不足：本次开蛋需要 {required}，"
+                f"剩余 {available}；可勾选自动使用经验书"
+            )
+        book_count = (
+            required - available + EXPERIENCE_PER_BOOK - 1
+        ) // EXPERIENCE_PER_BOOK
+        try:
+            self.backend.use_experience_books(book_count)
+        except Exception:
+            self.remaining_experience = None
+            raise
+        self.remaining_experience += book_count * EXPERIENCE_PER_BOOK
+
+    def _upgrade_pets(
+        self,
+        pets: tuple[Mapping[str, object], ...],
+        experience: int,
+        target_level: int,
+        should_stop: Callable[[], bool],
+        report: Callable[[str], None],
+    ) -> tuple[Mapping[str, object], ...] | None:
+        if not pets:
+            return ()
+        for pet in pets:
+            if should_stop():
+                return None
+            if self.remaining_experience is None or self.remaining_experience < experience:
+                raise RuntimeError("本地经验账本不足，已停止开蛋")
+            report(f"正在将 {pet['nick']} 升至{target_level}级")
+            try:
+                self.backend.add_hatch_experience(int(pet["pet_id"]), experience)
+            except Exception:
+                self.remaining_experience = None
+                raise
+            self.remaining_experience -= experience
+        refreshed = {
+            int(pet["pet_id"]): pet for pet in self.backend.load_pets()
+        }
+        upgraded = []
+        for pet in pets:
+            pet_id = int(pet["pet_id"])
+            current = refreshed.get(pet_id)
+            if current is None:
+                raise RuntimeError("升级前后宠物ID不一致，已停止")
+            if (
+                int(current["level"]) != target_level
+                or int(current["reincarnation_degree"]) != 0
+            ):
+                raise RuntimeError(
+                    f"本批宠物未全部达到0转{target_level}级，已停止"
+                )
+            upgraded.append(dict(current))
+        return tuple(upgraded)
+
+    def _store_and_collide(
+        self,
+        pets: tuple[Mapping[str, object], ...],
+        expected_bag_ids: set[int],
+        should_stop: Callable[[], bool],
+        report: Callable[[str], None],
+    ) -> int | None:
+        self._store_pets(pets, should_stop)
+        if should_stop():
+            return None
+        bag_ids = {int(pet["pet_id"]) for pet in self.backend.load_pets()}
+        if bag_ids != expected_bag_ids:
+            raise RuntimeError("待处理宠物未全部存入仓库，已停止碰蛋")
+        stored_ids = {
+            int(pet["pet_id"]) for pet in self.backend.load_storage_pets()
+        }
+        if not all(int(pet["pet_id"]) in stored_ids for pet in pets):
+            raise RuntimeError("仓库缺少待处理宠物，已停止碰蛋")
+        pair_count = len(pets) // 2
+        for index in range(0, pair_count * 2, 2):
+            if should_stop():
+                return None
+            report(f"正在进行第 {index // 2 + 1}/{pair_count} 次碰蛋")
+            self.backend.collide_pets(
+                int(pets[index]["pet_id"]),
+                int(pets[index + 1]["pet_id"]),
+            )
+        return pair_count
+
+    def _store_pets(self, pets, should_stop: Callable[[], bool]) -> None:
+        for pet in pets:
+            if should_stop():
+                return
+            self.backend.move_pet_to_store(pet)
+
+    @staticmethod
+    def _validate_batch(
+        pets,
+        level: int,
+        original=(),
+        expected_count: int = BATCH_SIZE,
+    ) -> tuple[Mapping[str, object], ...]:
+        by_id = {int(pet["pet_id"]): pet for pet in pets}
+        if len(pets) != expected_count or len(by_id) != expected_count:
+            raise RuntimeError(
+                f"背包宠物数量不是本批预期的{expected_count}只，"
+                "已停止；请刷新检查"
+            )
+        if any(int(pet["level"]) != level or int(pet["reincarnation_degree"]) != 0 for pet in pets):
+            raise RuntimeError(f"本批宠物未全部达到0转{level}级，已停止")
+        if original:
+            if set(by_id) != {int(pet["pet_id"]) for pet in original}:
+                raise RuntimeError("升级前后宠物ID不一致，已停止")
+            pets = [by_id[int(pet["pet_id"])] for pet in original]
+        return tuple(dict(pet) for pet in pets)

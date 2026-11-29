@@ -44,6 +44,7 @@ from PyQt6.QtWidgets import (
 )
 
 from map_locations import MAP_LOCATIONS
+from pet_hatching import HatchConfig, HatchProgress, HatchResult, HatchRunner, egg_species_name
 from pet_prediction import (
     PetBasis,
     PetPrediction,
@@ -70,6 +71,7 @@ from pet_respec import (
 )
 from protocol_backend import (
     EXPERIENCE_BOOK_ID,
+    ExperienceMutation,
     GIANT_ROCK_FRAGMENT_ID,
     PET_SKILL_OPTIONS,
     ProtocolBackend,
@@ -132,6 +134,38 @@ def build_wash_notification_metadata(
             lines.insert(2, f"**服务器：** {server}服")
         if current_map is not None:
             lines.insert(3, f"**当前地图：** {current_map}")
+    return tuple(lines)
+
+
+def build_hatch_notification_metadata(
+    egg_name: str,
+    requested_count: int,
+    opened_count: int,
+    comparison_level: int,
+    result_text: str,
+    started_at: datetime,
+    stopped_at: datetime,
+    *,
+    server: int | None = None,
+    remaining_experience: int | None = None,
+) -> tuple[str, ...]:
+    """Build the shared metadata for successful and completed hatch tasks."""
+    time_format = "%Y-%m-%d %H:%M:%S.%f"
+    lines = []
+    if server is not None:
+        lines.append(f"**服务器：** {server}服")
+    lines.extend(
+        (
+            f"**精灵蛋：** {egg_name}",
+            f"**比较等级：** 0转{comparison_level}级",
+            f"**开蛋进度：** {opened_count}/{requested_count}",
+            f"**开始时间：** {started_at.strftime(time_format)[:-3]}",
+            f"**停止时间：** {stopped_at.strftime(time_format)[:-3]}",
+            f"**结果：** {result_text}",
+        )
+    )
+    if remaining_experience is not None:
+        lines.append(f"**剩余经验：** {remaining_experience}")
     return tuple(lines)
 
 
@@ -615,9 +649,11 @@ class PetRespecApp(QMainWindow):
         self.prediction_tab = QWidget()
         self.simulator_tab = QWidget()
         self.misc_tab = QWidget()
+        self.hatching_tab = QWidget()
         self.result_tab = QWidget()
         for page, title in (
             (self.operation_tab, "洗点设置"),
+            (self.hatching_tab, "开蛋设置"),
             (self.prediction_tab, "成长预测"),
             (self.simulator_tab, "基数与洗宠模拟"),
             (self.misc_tab, "杂项"),
@@ -629,6 +665,7 @@ class PetRespecApp(QMainWindow):
         self._build_prediction_tab()
         self._build_simulator_tab()
         self._build_misc_tab()
+        self._build_hatching_tab()
         self._build_result_tab()
         self.notebook.currentChanged.connect(self._on_workspace_tab_changed)
         return frame
@@ -918,7 +955,7 @@ class PetRespecApp(QMainWindow):
         allocation_grid = QGridLayout(allocation_box)
         self.simulator_allocation_headers = [
             QLabel("0转99级"),
-            QLabel("0转50级"),
+            QLabel("0转13级"),
             QLabel("10转99级"),
         ]
         allocation_grid.addWidget(self._muted("属性"), 0, 0)
@@ -936,17 +973,20 @@ class PetRespecApp(QMainWindow):
         layout.addLayout(editors)
         controls = QHBoxLayout()
         controls.addWidget(QLabel("0转任意等级"))
-        self.simulator_level_entry = _line("50", 64)
+        self.simulator_level_entry = _line("13", 64)
         self.simulator_level_entry.textChanged.connect(self._update_simulator_allocation_header)
         controls.addWidget(self.simulator_level_entry)
         calculate_button = self._button("计算模拟", self._calculate_base_simulation, True)
         fill_strength_button = self._button("一键全加力量", self._fill_simulator_strength)
+        fill_intelligence_button = self._button("一键全加智力", self._fill_simulator_intelligence)
         reset_wave_button = self._button("清空波动", self._reset_simulator_wave)
         self._set_standard_icon(calculate_button, QStyle.StandardPixmap.SP_MediaPlay)
         self._set_standard_icon(fill_strength_button, QStyle.StandardPixmap.SP_ArrowRight)
+        self._set_standard_icon(fill_intelligence_button, QStyle.StandardPixmap.SP_ArrowRight)
         self._set_standard_icon(reset_wave_button, QStyle.StandardPixmap.SP_DialogResetButton)
         controls.addWidget(calculate_button)
         controls.addWidget(fill_strength_button)
+        controls.addWidget(fill_intelligence_button)
         controls.addWidget(reset_wave_button)
         controls.addStretch()
         self.simulator_status_label = self._muted("请先选择宠物")
@@ -954,7 +994,7 @@ class PetRespecApp(QMainWindow):
         layout.addLayout(controls)
         self.simulator_results_grid = QGridLayout()
         self.simulator_result_values: list[tuple[QLabel, list[QLabel], list[QLabel]]] = []
-        for column, title in enumerate(("0转1级", "0转99级", "0转50级", "10转99级")):
+        for column, title in enumerate(("0转1级", "0转99级", "0转13级", "10转99级")):
             card = QGroupBox(title)
             card_layout = QGridLayout(card)
             effort_values: list[QLabel] = []
@@ -984,7 +1024,7 @@ class PetRespecApp(QMainWindow):
         pushplus_row = QHBoxLayout(pushplus_frame)
         pushplus_row.addWidget(QLabel("PushPlus Token"))
         self.pushplus_token_entry = _line(self.pushplus_token)
-        self.pushplus_token_entry.setPlaceholderText("留空则关闭洗宠消息提示")
+        self.pushplus_token_entry.setPlaceholderText("留空则关闭洗宠和开蛋消息提示")
         self.save_pushplus_button = self._button("保存 Token", self._save_pushplus_token)
         self._set_standard_icon(
             self.save_pushplus_button, QStyle.StandardPixmap.SP_DialogSaveButton
@@ -1081,11 +1121,186 @@ class PetRespecApp(QMainWindow):
         layout.addWidget(map_frame)
         layout.addStretch()
 
+    def _build_hatching_tab(self) -> None:
+        layout = QVBoxLayout(self.hatching_tab)
+        layout.setContentsMargins(10, 12, 10, 10)
+        layout.setSpacing(8)
+        settings = QGridLayout()
+        settings.setHorizontalSpacing(10)
+        settings.addWidget(self._field_label("蛋编号"), 0, 0)
+        self.hatch_egg_combo = QComboBox()
+        self._polish_combo(self.hatch_egg_combo)
+        self.hatch_egg_combo.setMinimumWidth(145)
+        self.hatch_egg_combo.setMaximumWidth(300)
+        self.hatch_egg_combo.addItems([
+            f"{item_id} · {name}" for item_id, name in self.pet_egg_items
+        ])
+        self.hatch_egg_combo.currentIndexChanged.connect(
+            self._render_selected_hatch_egg_quantity
+        )
+        settings.addWidget(self.hatch_egg_combo, 1, 0)
+        self.hatch_egg_quantity_label = self._muted(
+            "当前蛋：背包 - | 仓库 - | 合计 -"
+        )
+        settings.addWidget(self.hatch_egg_quantity_label, 2, 0)
+
+        mode_widget = QWidget()
+        mode_layout = QVBoxLayout(mode_widget)
+        mode_layout.setContentsMargins(0, 0, 0, 0)
+        mode_layout.setSpacing(2)
+        self.hatch_base_mode = QRadioButton("基础五项")
+        self.hatch_derived_mode = QRadioButton("战斗面板")
+        self.hatch_base_mode.setChecked(True)
+        self.hatch_base_mode.toggled.connect(self._render_hatch_target_fields)
+        mode_layout.addWidget(self.hatch_base_mode)
+        mode_layout.addWidget(self.hatch_derived_mode)
+        settings.addWidget(mode_widget, 0, 1, 2, 1)
+
+        self.hatch_growth_label = self._field_label("成长 ≥")
+        settings.addWidget(self.hatch_growth_label, 0, 2)
+        self.hatch_growth_entry = _line("0", 70)
+        self.hatch_growth_entry.setValidator(
+            QIntValidator(0, 999999999, self.hatch_growth_entry)
+        )
+        self.hatch_growth_entry.setFixedWidth(70)
+        self.hatch_growth_entry.setToolTip("0 表示忽略成长")
+        settings.addWidget(self.hatch_growth_entry, 1, 2)
+
+        self.hatch_field_labels: list[QLabel] = []
+        self.hatch_target_entries: list[QLineEdit] = []
+        for column in range(3, 8):
+            label = self._field_label("")
+            self.hatch_field_labels.append(label)
+            settings.addWidget(label, 0, column)
+            entry = _line("0", 70)
+            entry.setValidator(QIntValidator(0, 999999999, entry))
+            entry.setFixedWidth(70)
+            entry.setToolTip("0 表示忽略该项")
+            self.hatch_target_entries.append(entry)
+            settings.addWidget(entry, 1, column)
+        settings.setColumnStretch(0, 1)
+
+        options_widget = QWidget()
+        options_layout = QHBoxLayout(options_widget)
+        options_layout.setContentsMargins(0, 0, 0, 0)
+        options_layout.setSpacing(12)
+        self.auto_hatch_upgrade = QCheckBox("自动升级13级比较")
+        self.auto_hatch_upgrade.setChecked(True)
+        self.auto_hatch_upgrade.toggled.connect(
+            lambda _checked: self._sync_controls()
+        )
+        options_layout.addWidget(self.auto_hatch_upgrade)
+        self.auto_hatch_books = QCheckBox("经验不足时自动使用经验书")
+        self.auto_hatch_books.setChecked(True)
+        options_layout.addWidget(self.auto_hatch_books)
+        settings.addWidget(options_widget, 3, 0)
+
+        count_widget = QWidget()
+        count_widget.setFixedWidth(142)
+        count_layout = QHBoxLayout(count_widget)
+        count_layout.setContentsMargins(0, 0, 0, 0)
+        count_layout.setSpacing(8)
+        self.hatch_count_label = self._field_label("开蛋数量")
+        count_layout.addWidget(self.hatch_count_label)
+        self.hatch_count_entry = _line("6", 70)
+        self.hatch_count_entry.setFixedWidth(70)
+        self.hatch_count_entry.setStyleSheet(
+            "min-height: 34px; max-height: 34px;"
+        )
+        self.hatch_count_entry.setValidator(
+            QIntValidator(1, 2147483646, self.hatch_count_entry)
+        )
+        count_layout.addWidget(self.hatch_count_entry)
+        settings.addWidget(
+            count_widget,
+            3,
+            2,
+            1,
+            2,
+            alignment=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+        )
+
+        self.hatch_simulator_button = self._button("基数模拟", self._open_hatch_basis_simulator)
+        self.start_hatching_button = self._button("开始开蛋", self._start_hatching, True)
+        self.stop_hatching_button = self._button("停止", self._stop_hatching)
+        hatch_control_height = 38
+        for widget in (
+            self.hatch_count_entry,
+            self.hatch_simulator_button,
+            self.start_hatching_button,
+            self.stop_hatching_button,
+        ):
+            widget.setFixedHeight(hatch_control_height)
+        actions_widget = QWidget()
+        actions_layout = QHBoxLayout(actions_widget)
+        actions_layout.setContentsMargins(0, 0, 0, 0)
+        actions_layout.setSpacing(8)
+        actions_layout.addWidget(self.hatch_simulator_button)
+        actions_layout.addWidget(self.start_hatching_button)
+        actions_layout.addWidget(self.stop_hatching_button)
+        settings.addWidget(
+            actions_widget,
+            3,
+            4,
+            1,
+            4,
+            alignment=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+        )
+        settings.setRowMinimumHeight(3, hatch_control_height)
+        layout.addLayout(settings)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        content = QWidget()
+        cards = QGridLayout(content)
+        cards.setContentsMargins(0, 0, 0, 0)
+        cards.setHorizontalSpacing(8)
+        cards.setVerticalSpacing(10)
+        cards.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.hatch_result_labels: list[tuple[QLabel, QLabel]] = []
+        self.hatch_result_cards: list[tuple[QGroupBox, QGroupBox]] = []
+        for index in range(6):
+            labels = []
+            pair = []
+            for column, level in enumerate((1, 13)):
+                card = QGroupBox(f"宠物 {index + 1}  {level}级")
+                card.setObjectName("hatchResultCard")
+                card.setMinimumHeight(172)
+                card.setMaximumHeight(188)
+                card.setStyleSheet(self._hatch_result_card_style(level))
+                box = QVBoxLayout(card)
+                box.setContentsMargins(10, 10, 10, 9)
+                label = QLabel("等待开蛋" if level == 1 else "等待升级")
+                label.setTextFormat(Qt.TextFormat.RichText)
+                label.setMinimumWidth(96)
+                label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                label.setWordWrap(False)
+                box.addWidget(label)
+                cards.addWidget(card, column, index)
+                labels.append(label)
+                pair.append(card)
+            self.hatch_result_labels.append(tuple(labels))
+            self.hatch_result_cards.append(tuple(pair))
+        for column in range(6):
+            cards.setColumnStretch(column, 1)
+        scroll.setWidget(content)
+        layout.addWidget(scroll, 1)
+        self.hatch_status_label = self._muted("尚未开始 · 原背包宠物会移入仓库")
+        self.hatch_status_label.setWordWrap(True)
+        layout.addWidget(self.hatch_status_label)
+        self.hatch_progress = QProgressBar()
+        self.hatch_progress.setRange(0, 6)
+        self.hatch_progress.setValue(0)
+        self.hatch_progress.setFormat("%v / %m · %p%")
+        layout.addWidget(self.hatch_progress)
+        self._render_hatch_target_fields()
+
     def _save_pushplus_token(self) -> None:
         self.pushplus_token = self.pushplus_token_entry.text().strip()
         if self.pushplus_token:
             self.settings.setValue("pushplus/token", self.pushplus_token)
-            message = "PushPlus Token 已保存，洗宠结束后会推送消息"
+            message = "PushPlus Token 已保存，洗宠和开蛋结束后会推送消息"
         else:
             self.settings.remove("pushplus/token")
             message = "PushPlus 消息提示已关闭"
@@ -1514,16 +1729,24 @@ class PetRespecApp(QMainWindow):
     def _load_simulator_species(self, pet: Mapping[str, object]) -> None:
         try:
             type_name = self.backend.pet_type_name(int(pet["type_id"]))
-            server = "active" if self.backend.server >= 11 else "normal"
-            self.simulator_basis = find_pet_basis(type_name, server)
         except (KeyError, LookupError, OSError, TypeError, ValueError) as exc:
             self._clear_simulator_species(f"无法载入基数：{exc}")
             return
+        self._load_simulator_species_name(type_name)
+
+    def _load_simulator_species_name(self, type_name: str) -> bool:
+        try:
+            server = "active" if self.backend.server >= 11 else "normal"
+            self.simulator_basis = find_pet_basis(type_name, server)
+        except (LookupError, OSError, ValueError) as exc:
+            self._clear_simulator_species(f"无法载入基数：{exc}")
+            return False
         basis = self.simulator_basis
         self.simulator_species_label.setText(f"{basis.name} · {'活动服' if server == 'active' else '普通服'} · 默认成长 {basis.growth:g}")
         for label, value in zip(self.simulator_original_labels, basis.base):
             label.setText(f"{value:g}")
         self._preview_simulator_target()
+        return True
 
     def _clear_simulator_species(self, message: str = "请先选择宠物") -> None:
         self.simulator_basis = None
@@ -1584,11 +1807,21 @@ class PetRespecApp(QMainWindow):
         try:
             level = self._read_simulator_level()
         except ValueError:
-            level = 50
+            level = 13
         limits = (98, level - 1, 98)
         for entries, limit in zip(self.simulator_point_entries, limits):
             for index, entry in enumerate(entries):
                 entry.setText(str(limit if index == 1 else 0))
+
+    def _fill_simulator_intelligence(self) -> None:
+        try:
+            level = self._read_simulator_level()
+        except ValueError:
+            level = 13
+        limits = (98, level - 1, 98)
+        for entries, limit in zip(self.simulator_point_entries, limits):
+            for index, entry in enumerate(entries):
+                entry.setText(str(limit if index == 4 else 0))
 
     def _reset_simulator_wave(self) -> None:
         for entry in self.simulator_wave_entries:
@@ -1726,6 +1959,202 @@ class PetRespecApp(QMainWindow):
         if self.busy_action == "wash":
             self.stop_event.set()
             self._set_status("正在停止，将在本次请求完成后结束")
+
+    @staticmethod
+    def _hatch_result_card_style(level: int, reached: bool = False) -> str:
+        if reached:
+            background = "#e8f6f1"
+            border = COLORS["success"]
+            title = COLORS["success"]
+            border_width = 2
+        elif level == 13:
+            background = "#f1f9f7"
+            border = "#b8dcd7"
+            title = COLORS["accent_dark"]
+            border_width = 1
+        else:
+            background = "#fbfdfd"
+            border = COLORS["line"]
+            title = COLORS["text"]
+            border_width = 1
+        return f"""
+            QGroupBox#hatchResultCard {{
+                background: {background};
+                border: {border_width}px solid {border};
+                border-radius: 8px;
+                margin-top: 12px;
+                padding-top: 12px;
+                font-weight: 700;
+            }}
+            QGroupBox#hatchResultCard::title {{
+                subcontrol-origin: margin;
+                left: 10px;
+                padding: 0 5px;
+                color: {title};
+                background: {background};
+            }}
+        """
+
+    @staticmethod
+    def _format_hatch_pet_detail(
+        pet: Mapping[str, object], reached: bool = False
+    ) -> str:
+        rows = []
+        for (base_key, base_label), (key, label) in zip(
+            BASE_FIELDS, DERIVED_FIELDS
+        ):
+            rows.append(
+                "<tr>"
+                f"<td style='color:{COLORS['muted']};padding:2px 3px 2px 0;'>{base_label}</td>"
+                f"<td style='color:{COLORS['text']};padding:2px 7px 2px 0;'><b>{pet[base_key]}</b></td>"
+                f"<td style='color:{COLORS['muted']};padding:2px 3px 2px 0;'>{label}</td>"
+                f"<td align='right' style='color:{COLORS['text']};padding:2px 0;'><b>{pet[key]}</b></td>"
+                "</tr>"
+            )
+        reached_row = (
+            f"<div style='color:{COLORS['success']};margin-top:5px;'><b>已达到预期</b></div>"
+            if reached
+            else ""
+        )
+        return (
+            f"<div style='color:{COLORS['muted']};'>成长 "
+            f"<span style='color:{COLORS['accent_dark']};font-size:17px;'><b>{pet['grow_value']}</b></span>"
+            "</div>"
+            "<table width='100%' cellspacing='0' cellpadding='0' style='margin-top:4px;'>"
+            + "".join(rows)
+            + "</table>"
+            + reached_row
+        )
+
+    def _render_hatch_progress(self, progress: HatchProgress) -> None:
+        self.hatch_progress.setValue(progress.completed)
+        self.hatch_status_label.setText(f"已开 {progress.opened} 个 · {progress.message}")
+        self._set_status(progress.message)
+        for index, labels in enumerate(self.hatch_result_labels):
+            for column, pets in enumerate((progress.level_one, progress.level_thirteen)):
+                card = self.hatch_result_cards[index][column]
+                level = 1 if column == 0 else 13
+                card.setStyleSheet(self._hatch_result_card_style(level))
+                if index >= len(pets):
+                    labels[column].setText("等待开蛋" if column == 0 else "等待升级")
+                    labels[column].setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    continue
+                pet = pets[index]
+                reached = (
+                    level == progress.comparison_level
+                    and int(pet["pet_id"]) in progress.reached_ids
+                )
+                if reached:
+                    card.setStyleSheet(self._hatch_result_card_style(level, True))
+                labels[column].setAlignment(
+                    Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft
+                )
+                labels[column].setText(
+                    self._format_hatch_pet_detail(pet, reached)
+                )
+
+    def _render_hatch_target_fields(self) -> None:
+        if not hasattr(self, "hatch_field_labels"):
+            return
+        base_mode = self.hatch_base_mode.isChecked()
+        fields = BASE_FIELDS if base_mode else DERIVED_FIELDS
+        upper_keys = {"endurance", "intelligence"} if base_mode else {"defense", "mp_max"}
+        for widget, (key, label) in zip(self.hatch_field_labels, fields):
+            widget.setText(f"{label} {'≤' if key in upper_keys else '≥'}")
+
+    def _open_hatch_basis_simulator(self) -> None:
+        index = self.hatch_egg_combo.currentIndex()
+        if index not in range(len(self.pet_egg_items)):
+            self._show_error("无法模拟", "请选择蛋编号")
+            return
+        try:
+            species = egg_species_name(self.pet_egg_items[index][1])
+        except ValueError as exc:
+            self._show_error("无法模拟", exc)
+            return
+        if not self._load_simulator_species_name(species):
+            self._show_error("无法模拟", self.simulator_species_label.text())
+            return
+        self.simulator_level_entry.setText("13")
+        self._reset_simulator_wave()
+        self._fill_simulator_strength()
+        self._calculate_base_simulation()
+        self.notebook.setCurrentWidget(self.simulator_tab)
+
+    def _start_hatching(self) -> None:
+        if not self.connected or self.busy_action:
+            return
+        try:
+            index = self.hatch_egg_combo.currentIndex()
+            if index not in range(len(self.pet_egg_items)):
+                raise ValueError("请选择蛋编号")
+            config = HatchConfig(
+                self.pet_egg_items[index][0],
+                self._read_misc_count(self.hatch_count_entry, "开蛋数量"),
+                tuple(int(entry.text().strip()) for entry in self.hatch_target_entries),
+                auto_books=self.auto_hatch_books.isChecked(),
+                mode="base" if self.hatch_base_mode.isChecked() else "derived",
+                growth_target=int(self.hatch_growth_entry.text().strip()),
+                auto_upgrade=self.auto_hatch_upgrade.isChecked(),
+            )
+            config.validate()
+        except ValueError as exc:
+            self._show_error("输入有误", exc)
+            return
+        self.stop_event.clear()
+        self.hatch_progress.setRange(0, config.count)
+        self._render_hatch_progress(HatchProgress(0, "正在准备开蛋"))
+        self._set_busy("hatch", "正在准备开蛋")
+
+        starting_experience = self.exp_tree_experience
+        hatch_started_at = datetime.now().astimezone()
+
+        def work() -> None:
+            result = error = state = refresh_error = None
+            runner = HatchRunner(self.backend, starting_experience)
+            try:
+                result = runner.run(
+                    config, self.stop_event.is_set,
+                    lambda progress: self.events.put(("hatch_progress", progress)),
+                )
+            except Exception as exc:
+                error = exc
+            # 即使中途失败，也读取实际库存，避免界面仍显示消耗前的数据。
+            try:
+                state = (
+                    self.backend.load_pets(), self.backend.load_storage_pets(),
+                    self.backend.load_item_quantities(), self.backend.load_misc_item_quantities(),
+                    (
+                        result.remaining_experience
+                        if result is not None
+                        else runner.remaining_experience
+                    ),
+                )
+            except Exception as exc:
+                refresh_error = exc
+            hatch_stopped_at = datetime.now().astimezone()
+            self.events.put(
+                (
+                    "hatch_finished",
+                    (
+                        config,
+                        result,
+                        error,
+                        state,
+                        refresh_error,
+                        hatch_started_at,
+                        hatch_stopped_at,
+                    ),
+                )
+            )
+
+        self._run_worker(work)
+
+    def _stop_hatching(self) -> None:
+        if self.busy_action == "hatch":
+            self.stop_event.set()
+            self.hatch_status_label.setText("正在停止，将在本次协议操作完成后结束；剩余宠物将保留")
+            self._set_status("正在停止开蛋")
 
     def _selected_storage_pet(self) -> dict[str, object] | None:
         selected_rows = self.storage_table.selectionModel().selectedRows()
@@ -2216,6 +2645,43 @@ class PetRespecApp(QMainWindow):
             bag = int(quantity.get("bag", 0))
             store = int(quantity.get("store", 0))
             label.setText(f"背包 {bag} | 仓库 {store} | 合计 {bag + store}")
+        self._update_pet_egg_options()
+
+    def _update_pet_egg_options(self) -> None:
+        if not hasattr(self, "pet_egg_combo") or not hasattr(self, "hatch_egg_combo"):
+            return
+        for combo in (self.pet_egg_combo, self.hatch_egg_combo):
+            selected_id = combo.currentData()
+            if selected_id is None and combo.currentIndex() in range(len(self.pet_egg_items)):
+                selected_id = self.pet_egg_items[combo.currentIndex()][0]
+            combo.blockSignals(True)
+            combo.clear()
+            for item_id, name in self.pet_egg_items:
+                quantity = self.misc_item_quantities.get(item_id, {})
+                bag = int(quantity.get("bag", 0))
+                store = int(quantity.get("store", 0))
+                total = str(bag + store) if self.connected else "-"
+                combo.addItem(f"{name} x {total}", item_id)
+            restored = combo.findData(selected_id)
+            combo.setCurrentIndex(restored if restored >= 0 else 0)
+            combo.blockSignals(False)
+        self._render_selected_hatch_egg_quantity()
+
+    def _render_selected_hatch_egg_quantity(self) -> None:
+        if not hasattr(self, "hatch_egg_quantity_label"):
+            return
+        item_id = self.hatch_egg_combo.currentData()
+        if not self.connected or item_id is None:
+            self.hatch_egg_quantity_label.setText(
+                "当前蛋：背包 - | 仓库 - | 合计 -"
+            )
+            return
+        quantity = self.misc_item_quantities.get(int(item_id), {})
+        bag = int(quantity.get("bag", 0))
+        store = int(quantity.get("store", 0))
+        self.hatch_egg_quantity_label.setText(
+            f"当前蛋：背包 {bag} | 仓库 {store} | 合计 {bag + store}"
+        )
 
     def _render_exp_tree_experience(self) -> None:
         text = "剩余经验 -" if not self.connected or self.exp_tree_experience is None else f"剩余经验 {self.exp_tree_experience}"
@@ -2279,11 +2745,18 @@ class PetRespecApp(QMainWindow):
     def _run_misc_action(self, action: str, pending: str, operation: Callable[[], Any], completed: str) -> None:
         if not self.connected or self.busy_action:
             return
+        current_experience = self.exp_tree_experience
         self._set_busy(action, pending)
 
         def work() -> None:
             try:
-                operation()
+                result = operation()
+                updated_experience = (
+                    result.apply(current_experience)
+                    if isinstance(result, ExperienceMutation)
+                    and current_experience is not None
+                    else current_experience
+                )
                 self.events.put(
                     (
                         "misc_completed",
@@ -2291,7 +2764,7 @@ class PetRespecApp(QMainWindow):
                             completed,
                             self.backend.load_item_quantities(),
                             self.backend.load_misc_item_quantities(),
-                            self.backend.load_exp_tree_experience(),
+                            updated_experience,
                         ),
                     )
                 )
@@ -2310,10 +2783,20 @@ class PetRespecApp(QMainWindow):
             return
         pet_id = int(self.selected_pet["pet_id"])
         name = str(self.selected_pet["nick"])
+        available = self.exp_tree_experience
+        if available is None or experience > available:
+            self._show_error(
+                "经验不足",
+                f"经验树剩余 {available if available is not None else '-'}，"
+                f"无法分配 {experience} 经验",
+            )
+            return
         self._run_exp_action(
             "allocate_pet_experience",
             f"正在向 {name} 分配 {experience} 经验（不转生）",
-            lambda: self.backend.allocate_pet_experience(pet_id, experience),
+            lambda: self.backend.allocate_pet_experience(
+                pet_id, experience, available
+            ),
             f"已向 {name} 分配 {experience} 经验（不转生）并自动加点",
             pet_id,
         )
@@ -2323,10 +2806,15 @@ class PetRespecApp(QMainWindow):
             return
         pet_id = int(self.selected_pet["pet_id"])
         name = str(self.selected_pet["nick"])
+        available = self.exp_tree_experience
+        if available is None or available <= 0:
+            return
         self._run_exp_action(
             "allocate_all_pet_experience",
             f"正在向 {name} 分配经验树全部经验",
-            lambda: self.backend.allocate_all_pet_experience(pet_id),
+            lambda: self.backend.allocate_all_pet_experience(
+                pet_id, available
+            ),
             f"已为 {name} 一键分配经验，达标时自动转生并加点",
             pet_id,
         )
@@ -2336,10 +2824,15 @@ class PetRespecApp(QMainWindow):
             return
         pet_id = int(self.selected_pet["pet_id"])
         name = str(self.selected_pet["nick"])
+        available = self.exp_tree_experience
+        if available is None:
+            return
         self._run_exp_action(
             "upgrade_pet_zero_99",
             f"正在将 {name} 升级到0转99级",
-            lambda: self.backend.upgrade_pet_to_zero_99(pet_id),
+            lambda: self.backend.upgrade_pet_to_zero_99(
+                pet_id, available
+            ),
             f"已将 {name} 升级到0转99级并自动加点",
             pet_id,
         )
@@ -2349,11 +2842,20 @@ class PetRespecApp(QMainWindow):
             return
         pet_id = int(self.selected_pet["pet_id"])
         name = str(self.selected_pet["nick"])
+        available = self.exp_tree_experience
+        if available is None:
+            return
         self._run_exp_action(
             "upgrade_pet_ten_99_with_books",
             f"正在按经验缺口使用经验书并将 {name} 升级到10转99级",
-            lambda: self.backend.upgrade_pet_to_ten_99_with_books(pet_id),
-            lambda count: f"已使用 {count} 本经验书并将 {name} 升级到10转99级" if count else f"经验树经验已足够，未使用经验书；已将 {name} 升级到10转99级",
+            lambda: self.backend.upgrade_pet_to_ten_99_with_books(
+                pet_id, available
+            ),
+            lambda change: (
+                f"已使用 {change.books_used} 本经验书并将 {name} 升级到10转99级"
+                if change.books_used
+                else f"经验树经验已足够，未使用经验书；已将 {name} 升级到10转99级"
+            ),
             pet_id,
             refresh_misc=True,
         )
@@ -2369,12 +2871,19 @@ class PetRespecApp(QMainWindow):
     ) -> None:
         if not self.connected or self.busy_action:
             return
+        current_experience = self.exp_tree_experience
         self._set_busy(action, pending)
 
         def work() -> None:
             try:
                 result = operation()
                 completion = completed(result) if callable(completed) else completed
+                updated_experience = (
+                    result.apply(current_experience)
+                    if isinstance(result, ExperienceMutation)
+                    and current_experience is not None
+                    else current_experience
+                )
                 self.events.put(
                     (
                         "exp_completed",
@@ -2382,7 +2891,7 @@ class PetRespecApp(QMainWindow):
                             completion,
                             pet_id,
                             self.backend.load_pets(),
-                            self.backend.load_exp_tree_experience(),
+                            updated_experience,
                             self.backend.load_misc_item_quantities() if refresh_misc else None,
                         ),
                     )
@@ -2405,6 +2914,7 @@ class PetRespecApp(QMainWindow):
         item_id, name = self.pet_egg_items[index]
         if not self.connected or self.busy_action:
             return
+        current_experience = self.exp_tree_experience
         self._set_busy("open_pet_eggs", f"正在开启 {count} 个{name}")
 
         def work() -> None:
@@ -2413,7 +2923,12 @@ class PetRespecApp(QMainWindow):
                 self.events.put(
                     (
                         "pet_eggs_opened",
-                        (f"已开启 {count} 个{name}", self.backend.load_pets(), self.backend.load_exp_tree_experience()),
+                        (
+                            f"已开启 {count} 个{name}",
+                            self.backend.load_pets(),
+                            current_experience,
+                            self.backend.load_misc_item_quantities(),
+                        ),
                     )
                 )
             except Exception as exc:
@@ -2449,7 +2964,7 @@ class PetRespecApp(QMainWindow):
         self.connect_button.setEnabled(idle and not self.connected)
         self.disconnect_button.setEnabled(idle and self.connected)
         self.refresh_button.setEnabled(idle and self.connected)
-        pet_selection_enabled = self.busy_action != "wash"
+        pet_selection_enabled = self.busy_action not in ("wash", "hatch")
         self.pet_table.setEnabled(pet_selection_enabled)
         self.storage_table.setEnabled(pet_selection_enabled)
         for widget in (self.uid_entry, self.password_entry, self.server_combo, self.show_password):
@@ -2486,6 +3001,12 @@ class PetRespecApp(QMainWindow):
         )
         for widget in (self.pet_egg_combo, self.pet_egg_count_entry, self.open_pet_eggs_button, self.map_combo, self.teleport_button):
             widget.setEnabled(idle and self.connected)
+        for widget in (self.hatch_egg_combo, self.hatch_count_entry, self.hatch_growth_entry, self.hatch_base_mode, self.hatch_derived_mode, self.auto_hatch_upgrade, *self.hatch_target_entries):
+            widget.setEnabled(idle)
+        self.auto_hatch_books.setEnabled(idle)
+        self.hatch_simulator_button.setEnabled(idle)
+        self.start_hatching_button.setEnabled(idle and self.connected)
+        self.stop_hatching_button.setEnabled(self.busy_action == "hatch")
         self.prediction_unknown_button.setEnabled(
             idle and self.connected and bag_selected and selected is not None and int(selected["attr_point_applied"]) > 0
         )
@@ -2499,6 +3020,44 @@ class PetRespecApp(QMainWindow):
             return
 
     def _handle_event(self, event: str, payload: Any) -> None:
+        if event == "hatch_progress":
+            self._render_hatch_progress(payload)
+            return
+        if event == "hatch_finished":
+            (
+                config,
+                result,
+                error,
+                state,
+                refresh_error,
+                started_at,
+                stopped_at,
+            ) = payload
+            if state is not None:
+                self.bag_pets, self.storage_pets, self.item_quantities, self.misc_item_quantities, self.exp_tree_experience = state
+                self.selected_pet = None
+                self.selected_pet_location = None
+                self._render_pet_list()
+                self._render_storage_list()
+                self._update_item_options()
+                self._render_misc_quantities()
+                self._render_exp_tree_experience()
+            if error is not None:
+                message = f"开蛋失败：{error}"
+            else:
+                reason = {"target": "开蛋成功，已保留达标宠物，其余宠物已完成处理", "stopped": "已停止，剩余宠物已保留", "limit": "已达到指定数量，未达标批次已完成碰蛋"}[result.reason]
+                message = f"{reason} · 已开 {result.opened} 个"
+            if refresh_error is not None:
+                message += f"；刷新库存失败，请重新连接或刷新：{refresh_error}"
+            self.hatch_status_label.setText(message)
+            self._set_busy(None, message)
+            if error is not None or refresh_error is not None:
+                self._show_error("开蛋任务异常", message)
+            if result is not None:
+                self._send_hatch_notification(
+                    config, result, started_at, stopped_at
+                )
+            return
         if event == "connected":
             server, self.bag_pets, self.storage_pets, self.item_quantities, self.misc_item_quantities, self.exp_tree_experience = payload
             self.connected = True
@@ -2539,20 +3098,22 @@ class PetRespecApp(QMainWindow):
             self._render_misc_quantities()
             return
         if event == "pet_eggs_opened":
-            text, self.bag_pets, self.exp_tree_experience = payload
+            text, self.bag_pets, self.exp_tree_experience, self.misc_item_quantities = payload
             self._set_busy(None, text)
             self._render_pet_list()
             self._render_exp_tree_experience()
+            self._render_misc_quantities()
             return
         if event == "teleport_completed":
             self._set_busy(None, payload)
             self._render_current_location()
             return
         if event == "notification_sent":
-            self._set_status("洗宠结果已通过 PushPlus 推送")
+            self._set_status(f"{payload}已通过 PushPlus 推送")
             return
         if event == "notification_failed":
-            self._set_status(f"洗宠结果已完成，但 PushPlus 推送失败：{payload}")
+            source, exc = payload
+            self._set_status(f"{source}已完成，但 PushPlus 推送失败：{exc}")
             return
         if event == "storage_info":
             request_id, pet = payload
@@ -2639,6 +3200,9 @@ class PetRespecApp(QMainWindow):
             return
         if event == "error":
             action, exc = payload
+            if action in {'upgrade_pet_ten_99_with_books', 'allocate_pet_experience', 'allocate_all_pet_experience', 'upgrade_pet_zero_99', 'use_experience_books'}:
+                self.exp_tree_experience = None
+                self._render_exp_tree_experience()
             self._set_busy(None)
             if action == "connect":
                 self.connected = False
@@ -2781,9 +3345,87 @@ class PetRespecApp(QMainWindow):
         def work() -> None:
             try:
                 send_pushplus(token, title, content)
-                self.events.put(("notification_sent", None))
+                self.events.put(("notification_sent", "洗宠结果"))
             except Exception as exc:
-                self.events.put(("notification_failed", exc))
+                self.events.put(("notification_failed", ("洗宠结果", exc)))
+
+        self._run_worker(work)
+
+    def _hatch_notification_content(
+        self,
+        config: HatchConfig,
+        result: HatchResult,
+        started_at: datetime,
+        stopped_at: datetime,
+    ) -> tuple[str, str]:
+        reason_text = {
+            "target": "已达到预期并保留达标宠物",
+            "limit": "已达到指定开蛋数量",
+            "stopped": "已由用户停止",
+        }.get(str(result.reason), str(result.reason))
+        title = "开蛋成功" if result.reason == "target" else "开蛋结束"
+        egg_name = next(
+            (
+                name
+                for item_id, name in self.pet_egg_items
+                if item_id == config.item_id
+            ),
+            str(config.item_id),
+        )
+        comparison_level = 13 if config.auto_upgrade else 1
+        content_lines = list(
+            build_hatch_notification_metadata(
+                egg_name,
+                config.count,
+                int(result.opened),
+                comparison_level,
+                reason_text,
+                started_at,
+                stopped_at,
+                server=self.backend.server,
+                remaining_experience=result.remaining_experience,
+            )
+        )
+        if result.reason == "target" and result.reached_ids:
+            kept_id = int(result.reached_ids[0])
+            pet = next(
+                (
+                    pet
+                    for pet in self.bag_pets
+                    if int(pet["pet_id"]) == kept_id
+                ),
+                None,
+            )
+            if pet is not None:
+                content_lines.extend(
+                    (
+                        f"**成长：** {pet['grow_value']}",
+                        f"**基础五项：** {self._format_fields(pet, BASE_FIELDS)}",
+                        f"**战斗面板：** {self._format_fields(pet, DERIVED_FIELDS)}",
+                    )
+                )
+        return title, "\n\n".join(content_lines)
+
+    def _send_hatch_notification(
+        self,
+        config: HatchConfig,
+        result: HatchResult,
+        started_at: datetime,
+        stopped_at: datetime,
+    ) -> None:
+        token = self.pushplus_token.strip()
+        if not token:
+            return
+        title, content = self._hatch_notification_content(
+            config, result, started_at, stopped_at
+        )
+
+        def work() -> None:
+            try:
+                send_pushplus(token, title, content)
+                self.events.put(("notification_sent", "开蛋结果"))
+            except Exception as exc:
+                self.events.put(("notification_failed", ("开蛋结果", exc)))
 
         self._run_worker(work)
 
@@ -2805,6 +3447,11 @@ class PetRespecApp(QMainWindow):
         self._sync_controls()
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        if self.busy_action == "hatch":
+            self._stop_hatching()
+            self._set_status("正在停止开蛋；等待当前操作结束后即可关闭")
+            event.ignore()
+            return
         if self.busy_action == "unknown_point_prediction":
             QMessageBox.warning(self, "正在恢复宠物加点", "未知加点预测尚未完成，必须等待原自由加点恢复后才能关闭。")
             event.ignore()

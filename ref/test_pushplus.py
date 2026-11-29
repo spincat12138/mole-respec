@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 from gui import build_wash_notification_metadata
+from gui_qt import build_hatch_notification_metadata
 from pushplus import send_pushplus
 
 
@@ -17,6 +18,33 @@ class FakeResponse:
 
 
 class PushPlusTests(unittest.TestCase):
+    def test_hatch_notification_metadata_covers_success_and_end_fields(self):
+        started_at = datetime(2026, 11, 29, 8, 9, 10, 123000)
+        stopped_at = datetime(2026, 11, 29, 8, 10, 11, 456000)
+        self.assertEqual(
+            build_hatch_notification_metadata(
+                "测试精灵蛋",
+                600,
+                18,
+                13,
+                "已达到预期并保留达标宠物",
+                started_at,
+                stopped_at,
+                server=11,
+                remaining_experience=12345,
+            ),
+            (
+                "**服务器：** 11服",
+                "**精灵蛋：** 测试精灵蛋",
+                "**比较等级：** 0转13级",
+                "**开蛋进度：** 18/600",
+                "**开始时间：** 2026-11-29 08:09:10.123",
+                "**停止时间：** 2026-11-29 08:10:11.456",
+                "**结果：** 已达到预期并保留达标宠物",
+                "**剩余经验：** 12345",
+            ),
+        )
+
     def test_notification_metadata_uses_shared_template(self):
         started_at = datetime(2026, 11, 25, 8, 9, 10, 123000, timezone(timedelta(hours=8)))
         stopped_at = datetime(2026, 11, 25, 8, 10, 11, 456000, timezone(timedelta(hours=8)))
