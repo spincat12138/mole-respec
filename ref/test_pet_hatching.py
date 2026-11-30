@@ -1,5 +1,7 @@
 import struct
 import unittest
+from dataclasses import replace
+from types import SimpleNamespace
 from unittest import mock
 
 from pet_hatching import (
@@ -8,7 +10,10 @@ from pet_hatching import (
     LEVEL_5_EXPERIENCE,
     LEVEL_13_EXPERIENCE,
     egg_species_name,
+    is_basis_target_reached,
 )
+from pet_prediction import find_pet_basis, round_display, scenario
+from pet_respec import BASE_FIELDS, DERIVED_FIELDS
 from protocol_backend import ProtocolBackend
 
 
@@ -461,6 +466,167 @@ class HatchingTests(unittest.TestCase):
                 config = HatchConfig(310001, 1, target_slots)
                 with self.assertRaises(ValueError):
                     config.validate()
+
+
+class BasisHatchFake(HatchFake):
+    def __init__(self, passing_ids=()):
+        super().__init__()
+        self.basis = find_pet_basis("巴布", "active")
+        self.passing_ids = set(passing_ids)
+
+    def update_panels(self):
+        for pet in self.bag:
+            pet_id = pet["pet_id"]
+            if pet_id == 99:
+                continue
+            wave = (2, 2, -2, 0, -2) if pet_id in self.passing_ids else (0, 0, 0, 0, 0)
+            base = tuple(value + change for value, change in zip(self.basis.base, wave))
+            level = pet["level"]
+            points = (0, level - 1, 0, 0, 0)
+            panel = scenario(base, level, 0, points)
+            pet.update(
+                grow_value=round_display(self.basis.growth),
+                attr_point_applied=level - 1,
+                **dict(zip((key for key, _ in BASE_FIELDS), panel.efforts)),
+                **dict(zip((key for key, _ in DERIVED_FIELDS), panel.battle)),
+            )
+
+    def open_stored_pet_eggs(self, *args):
+        quantities = super().open_stored_pet_eggs(*args)
+        self.update_panels()
+        return quantities
+
+    def add_hatch_experience(self, *args):
+        super().add_hatch_experience(*args)
+        self.update_panels()
+
+
+class BasisComparisonTests(unittest.TestCase):
+    def setUp(self):
+        self.config = HatchConfig(
+            310001, 12, ((1, 0, 0, 0, 0, 0),),
+            compare_basis=True,
+            basis_target_slots=((1, 1, -1, 0, -1), None, None),
+        )
+
+    def run_hatch(self, backend, config=None, callback=lambda p: None):
+        config = config or self.config
+        return HatchRunner(
+            backend, egg_quantities={"bag": 0, "store": config.count}, basis=backend.basis,
+        ).run(config, lambda: False, callback)
+
+    def test_signed_decimal_thresholds_zero_and_reverse_comparisons(self):
+        target = ((1.5, 2.5, -1.5, 3.5, -2.5),)
+        changes = (1.5, 2.5, -1.5, 3.5, -2.5)
+        self.assertTrue(is_basis_target_reached(changes, target))
+        for index in range(5):
+            worse = list(changes)
+            worse[index] += 0.1 if index in (2, 4) else -0.1
+            with self.subTest(index=index):
+                self.assertFalse(is_basis_target_reached(tuple(worse), target))
+        self.assertTrue(is_basis_target_reached((-9, -9, 9, -9, 9), ((0, 0, 0, 0, 0),)))
+
+    def test_alternative_groups_do_not_mix_conditions(self):
+        groups = ((2, 0, 0, 0, -2), (0, 2, -2, 0, 0))
+        self.assertFalse(is_basis_target_reached((2, 2, 0, 0, 0), groups))
+        self.assertTrue(is_basis_target_reached((0, 2, -2, 0, 0), groups))
+
+    def test_rejected_batch_is_collided_then_next_batch_succeeds(self):
+        backend = BasisHatchFake(passing_ids=(7,))
+        progress = []
+        result = self.run_hatch(backend, callback=progress.append)
+        self.assertEqual(result.reason, "target")
+        self.assertEqual(result.opened, 12)
+        self.assertEqual(result.reached_ids, (7,))
+        self.assertEqual([pet["pet_id"] for pet in backend.bag], [7])
+        self.assertEqual(backend.collisions, [(1, 2), (3, 4), (5, 6), (8, 9), (10, 11)])
+        self.assertTrue(any("基数变化量未达标" in p.message for p in progress))
+        self.assertEqual(progress[-1].kept_prediction.candidates[0].base_wave, (2, 2, -2, 0, -2))
+
+    def test_later_pet_in_same_batch_can_succeed(self):
+        backend = BasisHatchFake(passing_ids=(2,))
+        result = self.run_hatch(backend)
+        self.assertEqual(result.opened, 6)
+        self.assertEqual(result.reached_ids, (2,))
+        self.assertEqual([pet["pet_id"] for pet in backend.bag], [2])
+        self.assertEqual(backend.collisions, [(1, 3), (4, 5)])
+
+    def test_all_basis_misses_end_at_count_limit(self):
+        backend = BasisHatchFake()
+        result = self.run_hatch(backend)
+        self.assertEqual(result.reason, "limit")
+        self.assertEqual(result.opened, 12)
+        self.assertEqual(len(backend.collisions), 6)
+
+    def test_disabled_or_unselected_basis_does_not_predict(self):
+        configs = (
+            replace(self.config, compare_basis=False),
+            replace(self.config, basis_target_slots=(None, None, None)),
+        )
+        for config in configs:
+            with self.subTest(config=config), mock.patch("pet_hatching.predict_pet") as predict:
+                result = self.run_hatch(BasisHatchFake(), config)
+                self.assertEqual(result.reached_ids, (1,))
+                predict.assert_not_called()
+
+    def test_basis_is_not_checked_before_panel_matches(self):
+        config = replace(self.config, target_slots=((999, 0, 0, 0, 0, 0),))
+        with mock.patch("pet_hatching.predict_pet") as predict:
+            result = self.run_hatch(BasisHatchFake(), config)
+        self.assertEqual(result.reason, "limit")
+        predict.assert_not_called()
+
+    def test_level_one_and_third_basis_group_can_match(self):
+        config = replace(
+            self.config, auto_upgrade=False,
+            basis_target_slots=(None, None, (0, -9, 0, 0, 0)),
+        )
+        backend = BasisHatchFake()
+        result = self.run_hatch(backend, config)
+        self.assertEqual(result.reached_ids, (1,))
+        self.assertEqual(backend.bag[0]["level"], 1)
+        self.assertEqual(backend.allocations, [(i, LEVEL_5_EXPERIENCE) for i in range(2, 7)])
+
+    def test_only_highest_ranked_prediction_is_used(self):
+        prediction = SimpleNamespace(candidates=(
+            SimpleNamespace(base_wave=(0, 0, 0, 0, 0)),
+            SimpleNamespace(base_wave=(2, 2, -2, 0, -2)),
+        ))
+        with mock.patch("pet_hatching.predict_pet", return_value=prediction):
+            result = self.run_hatch(BasisHatchFake())
+        self.assertEqual(result.reason, "limit")
+
+    def test_prediction_failure_preserves_batch_without_colliding(self):
+        backend = BasisHatchFake()
+        with mock.patch("pet_hatching.predict_pet", side_effect=ValueError("无候选")):
+            with self.assertRaisesRegex(ValueError, "基数预测失败.*无候选"):
+                self.run_hatch(backend)
+        self.assertEqual(backend.opened, 6)
+        self.assertEqual([pet["pet_id"] for pet in backend.bag], list(range(1, 7)))
+        self.assertEqual(backend.collisions, [])
+
+    def test_missing_basis_is_rejected_before_mutation(self):
+        backend = BasisHatchFake()
+        runner = HatchRunner(backend, egg_quantities={"bag": 0, "store": 12})
+        with self.assertRaisesRegex(ValueError, "原始基数"):
+            runner.run(self.config, lambda: False, lambda p: None)
+        self.assertEqual(backend.bag[0]["pet_id"], 99)
+        self.assertEqual(backend.opened, 0)
+        self.assertEqual(backend.store, [])
+
+    def test_invalid_basis_targets_are_rejected_before_mutation(self):
+        invalid_slots = (
+            ((1, 2, 3),), ((float("nan"), 0, 0, 0, 0),),
+            ((float("inf"), 0, 0, 0, 0),), (("1", 0, 0, 0, 0),),
+            ((True, 0, 0, 0, 0),), ((1, 0, 0, 0, 0),) * 4,
+        )
+        for slots in invalid_slots:
+            with self.subTest(slots=slots):
+                backend = BasisHatchFake()
+                with self.assertRaises(ValueError):
+                    self.run_hatch(backend, replace(self.config, basis_target_slots=slots))
+                self.assertEqual(backend.bag[0]["pet_id"], 99)
+                self.assertEqual(backend.store, [])
 
 
 class HatchingProtocolTests(unittest.TestCase):

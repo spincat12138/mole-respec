@@ -9,10 +9,8 @@ build/
 *.dist/
 *.onefile-build/
 
-ref/index.html
-ref/extract_prediction_data.py
 pet_results.db
-ref/test_pet_respec.py
+ref/*
 
 *.exe
 

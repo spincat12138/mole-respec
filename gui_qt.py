@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from PyQt6.QtCore import QSettings, QSize, Qt, QTimer
-from PyQt6.QtGui import QColor, QCloseEvent, QIcon, QIntValidator, QPixmap
+from PyQt6.QtGui import QColor, QCloseEvent, QDoubleValidator, QIcon, QIntValidator, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -148,12 +148,15 @@ def build_hatch_notification_metadata(
     *,
     server: int | None = None,
     remaining_experience: int | None = None,
+    current_map: str | None = None,
 ) -> tuple[str, ...]:
     """Build the shared metadata for successful and completed hatch tasks."""
     time_format = "%Y-%m-%d %H:%M:%S.%f"
     lines = []
     if server is not None:
         lines.append(f"**服务器：** {server}服")
+    if current_map is not None:
+        lines.append(f"**当前地图：** {current_map}")
     lines.extend(
         (
             f"**精灵蛋：** {egg_name}",
@@ -250,6 +253,11 @@ AUTO_TARGET_KEYS = {
         frozenset(("hp_max", "speed")),
     ),
 }
+HATCH_TARGET_WAVES = (
+    (0, 8, 0, 0, 0),
+    (0, 6, 0, 6, 0),
+    (0, 0, 0, 8, 0),
+)
 
 
 def automatic_target_groups(
@@ -295,7 +303,7 @@ def automatic_hatch_target_groups(
         raise ValueError("请选择基础五项或战斗面板")
     fields = BASE_FIELDS if mode == "base" else DERIVED_FIELDS
     groups = []
-    for wave, included_keys in zip(AUTO_TARGET_WAVES, AUTO_TARGET_KEYS[mode]):
+    for wave in HATCH_TARGET_WAVES:
         target_basis = apply_basis_wave(basis.base, wave)
         unallocated = scenario(target_basis, 13, 0, (0, 0, 0, 0, 0))
         allocation_points = default_prediction_points(
@@ -315,13 +323,11 @@ def automatic_hatch_target_groups(
         values.update(
             (key, value) for (key, _), value in zip(DERIVED_FIELDS, result.battle)
         )
-        if mode == "base":
-            values["intelligence"] = 0
         groups.append((
             values["grow_value"],
             *(
-                values[key] if key in included_keys else 0
-                for key, _label in fields
+                values[key] if change else 0
+                for (key, _label), change in zip(fields, wave)
             ),
         ))
     return tuple(groups)
@@ -398,6 +404,7 @@ class PetRespecApp(QMainWindow):
         self.item_quantities: dict[int, int] = {}
         self.misc_item_quantities: dict[int, dict[str, int]] = {}
         self.exp_tree_experience: int | None = None
+        self.hatch_latest_progress: HatchProgress | None = None
         self.target_group_entries: list[list[QLineEdit]] = []
         self.target_group_checks: list[QCheckBox] = []
         self.simulator_basis: PetBasis | None = None
@@ -736,13 +743,15 @@ class PetRespecApp(QMainWindow):
         self.misc_tab = QWidget()
         self.hatching_tab = QWidget()
         self.result_tab = QWidget()
+        self.hatch_result_tab = QWidget()
         for page, title in (
             (self.operation_tab, "洗点设置"),
             (self.hatching_tab, "开蛋设置"),
             (self.prediction_tab, "成长预测"),
             (self.simulator_tab, "基数与洗宠模拟"),
-            (self.misc_tab, "杂项"),
             (self.result_tab, "洗点结果"),
+            (self.hatch_result_tab, "开蛋结果"),
+            (self.misc_tab, "杂项"),
         ):
             self.notebook.addTab(page, title)
         layout.addWidget(self.notebook)
@@ -752,6 +761,7 @@ class PetRespecApp(QMainWindow):
         self._build_misc_tab()
         self._build_hatching_tab()
         self._build_result_tab()
+        self._build_hatch_result_tab()
         self.notebook.currentChanged.connect(self._on_workspace_tab_changed)
         return frame
 
@@ -1210,13 +1220,19 @@ class PetRespecApp(QMainWindow):
         layout = QVBoxLayout(self.hatching_tab)
         layout.setContentsMargins(10, 12, 10, 10)
         layout.setSpacing(8)
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(8)
+        content_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         settings = QGridLayout()
-        settings.setHorizontalSpacing(10)
+        settings.setHorizontalSpacing(12)
+        settings.setVerticalSpacing(6)
+        settings.setColumnStretch(0, 1)
         settings.addWidget(self._field_label("蛋编号"), 0, 0)
         self.hatch_egg_combo = QComboBox()
         self._polish_combo(self.hatch_egg_combo)
         self.hatch_egg_combo.setMinimumWidth(145)
-        self.hatch_egg_combo.setMaximumWidth(300)
         self.hatch_egg_combo.addItems([
             f"{item_id} · {name}" for item_id, name in self.pet_egg_items
         ])
@@ -1227,28 +1243,35 @@ class PetRespecApp(QMainWindow):
         self.hatch_egg_quantity_label = self._muted(
             "当前蛋：背包 - | 仓库 - | 合计 -"
         )
-        settings.addWidget(self.hatch_egg_quantity_label, 2, 0)
 
+        target_box = QGroupBox("属性比较")
+        targets = QGridLayout(target_box)
+        targets.setHorizontalSpacing(10)
+        targets.setVerticalSpacing(8)
+        targets.setColumnMinimumWidth(0, 88)
+        targets.setColumnMinimumWidth(1, 64)
+        for column in range(2, 8):
+            targets.setColumnStretch(column, 1)
         mode_widget = QWidget()
         mode_layout = QVBoxLayout(mode_widget)
         mode_layout.setContentsMargins(0, 0, 0, 0)
-        mode_layout.setSpacing(2)
+        mode_layout.setSpacing(12)
         self.hatch_base_mode = QRadioButton("基础五项")
         self.hatch_derived_mode = QRadioButton("战斗面板")
         self.hatch_base_mode.setChecked(True)
         self.hatch_base_mode.toggled.connect(self._render_hatch_target_fields)
         mode_layout.addWidget(self.hatch_base_mode)
         mode_layout.addWidget(self.hatch_derived_mode)
-        settings.addWidget(mode_widget, 0, 1, 4, 1)
+        targets.addWidget(mode_widget, 1, 0, 3, 1, alignment=Qt.AlignmentFlag.AlignVCenter)
 
         self.hatch_growth_label = self._field_label("成长 ≥")
-        settings.addWidget(self.hatch_growth_label, 0, 3)
+        targets.addWidget(self.hatch_growth_label, 0, 2)
 
         self.hatch_field_labels: list[QLabel] = []
-        for column in range(4, 9):
+        for column in range(3, 8):
             label = self._field_label("")
             self.hatch_field_labels.append(label)
-            settings.addWidget(label, 0, column)
+            targets.addWidget(label, 0, column)
 
         self.hatch_target_group_checks: list[QCheckBox] = []
         self.hatch_growth_entries: list[QLineEdit] = []
@@ -1258,33 +1281,34 @@ class PetRespecApp(QMainWindow):
             check = QCheckBox(f"候选 {group_index + 1}")
             check.setChecked(group_index == 0)
             check.toggled.connect(lambda _checked: self._sync_controls())
-            settings.addWidget(check, row, 2)
+            targets.addWidget(check, row, 1)
 
-            growth_entry = _line("0", 70)
+            growth_entry = _line("0")
             growth_entry.setValidator(QIntValidator(0, 999999999, growth_entry))
-            growth_entry.setFixedWidth(70)
+            growth_entry.setMinimumWidth(70)
             growth_entry.setToolTip("0 表示忽略成长")
             growth_entry.setEnabled(group_index == 0)
-            settings.addWidget(growth_entry, row, 3)
+            targets.addWidget(growth_entry, row, 2)
 
             entries = []
-            for column in range(4, 9):
-                entry = _line("0", 70)
+            for column in range(3, 8):
+                entry = _line("0")
                 entry.setValidator(QIntValidator(0, 999999999, entry))
-                entry.setFixedWidth(70)
+                entry.setMinimumWidth(70)
                 entry.setToolTip("0 表示忽略该项")
                 entry.setEnabled(group_index == 0)
                 entries.append(entry)
-                settings.addWidget(entry, row, column)
+                targets.addWidget(entry, row, column)
             self.hatch_target_group_checks.append(check)
             self.hatch_growth_entries.append(growth_entry)
             self.hatch_target_group_entries.append(entries)
-        settings.setColumnStretch(0, 1)
 
         options_widget = QWidget()
         options_layout = QHBoxLayout(options_widget)
         options_layout.setContentsMargins(0, 0, 0, 0)
-        options_layout.setSpacing(12)
+        options_layout.setSpacing(20)
+        options_layout.addWidget(self.hatch_egg_quantity_label)
+        options_layout.addStretch()
         self.auto_hatch_upgrade = QCheckBox("自动升级13级比较")
         self.auto_hatch_upgrade.setChecked(True)
         self.auto_hatch_upgrade.toggled.connect(
@@ -1294,32 +1318,20 @@ class PetRespecApp(QMainWindow):
         self.auto_hatch_books = QCheckBox("经验不足时自动使用经验书")
         self.auto_hatch_books.setChecked(True)
         options_layout.addWidget(self.auto_hatch_books)
-        settings.addWidget(options_widget, 4, 0, 1, 2)
+        self.hatch_compare_basis = QCheckBox("基数比较")
+        self.hatch_compare_basis.setChecked(True)
+        self.hatch_compare_basis.toggled.connect(lambda _checked: self._sync_controls())
+        options_layout.addWidget(self.hatch_compare_basis)
+        settings.addWidget(options_widget, 2, 0, 1, 3)
 
-        count_widget = QWidget()
-        count_widget.setFixedWidth(142)
-        count_layout = QHBoxLayout(count_widget)
-        count_layout.setContentsMargins(0, 0, 0, 0)
-        count_layout.setSpacing(8)
         self.hatch_count_label = self._field_label("开蛋数量")
-        count_layout.addWidget(self.hatch_count_label)
+        settings.addWidget(self.hatch_count_label, 0, 1)
         self.hatch_count_entry = _line("6", 70)
         self.hatch_count_entry.setFixedWidth(70)
-        self.hatch_count_entry.setStyleSheet(
-            "min-height: 34px; max-height: 34px;"
-        )
         self.hatch_count_entry.setValidator(
             QIntValidator(1, 2147483646, self.hatch_count_entry)
         )
-        count_layout.addWidget(self.hatch_count_entry)
-        settings.addWidget(
-            count_widget,
-            4,
-            3,
-            1,
-            2,
-            alignment=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-        )
+        settings.addWidget(self.hatch_count_entry, 1, 1)
 
         self.hatch_fill_targets_button = self._button(
             "一键填充", self._fill_hatch_target_candidates
@@ -1333,6 +1345,7 @@ class PetRespecApp(QMainWindow):
         self.stop_hatching_button = self._button("停止", self._stop_hatching)
         hatch_control_height = 38
         for widget in (
+            self.hatch_egg_combo,
             self.hatch_count_entry,
             self.hatch_fill_targets_button,
             self.hatch_simulator_button,
@@ -1343,27 +1356,79 @@ class PetRespecApp(QMainWindow):
         actions_widget = QWidget()
         actions_layout = QHBoxLayout(actions_widget)
         actions_layout.setContentsMargins(0, 0, 0, 0)
-        actions_layout.setSpacing(8)
+        actions_layout.setSpacing(10)
         actions_layout.addWidget(self.hatch_fill_targets_button)
         actions_layout.addWidget(self.hatch_simulator_button)
         actions_layout.addWidget(self.start_hatching_button)
         actions_layout.addWidget(self.stop_hatching_button)
         settings.addWidget(
             actions_widget,
-            4,
-            5,
             1,
-            4,
-            alignment=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            2,
+            alignment=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
         )
-        settings.setRowMinimumHeight(4, hatch_control_height)
-        layout.addLayout(settings)
+        content_layout.addLayout(settings)
+        content_layout.addWidget(target_box)
+        basis_box = QGroupBox("基数比较")
+        basis_targets = QGridLayout(basis_box)
+        basis_targets.setHorizontalSpacing(10)
+        basis_targets.setVerticalSpacing(8)
+        basis_targets.setColumnMinimumWidth(0, 64)
+        for column in range(1, 6):
+            basis_targets.setColumnStretch(column, 1)
+        basis_note = self._muted("0 忽略，三组选其一或不选；多解按权重最高候选比较")
+        basis_note.setWordWrap(True)
+        basis_targets.addWidget(basis_note, 0, 0, 1, 6)
+        for column, (_key, label) in enumerate(BASE_FIELDS, 1):
+            direction = "≤" if column in (3, 5) else "≥"
+            basis_targets.addWidget(self._field_label(f"{label}基数变化量 {direction}"), 1, column)
+        self.hatch_basis_group_checks: list[QCheckBox] = []
+        self.hatch_basis_group_entries: list[list[QLineEdit]] = []
+        for group_index in range(3):
+            check = QCheckBox(f"候选 {group_index + 1}")
+            check.setChecked(group_index == 0)
+            check.toggled.connect(lambda _checked: self._sync_controls())
+            basis_targets.addWidget(check, group_index + 2, 0)
+            entries = []
+            for column in range(1, 6):
+                entry = _line("0")
+                entry.setMinimumWidth(70)
+                validator = QDoubleValidator(-999999999, 999999999, 7, entry)
+                validator.setNotation(QDoubleValidator.Notation.StandardNotation)
+                entry.setValidator(validator)
+                entry.setToolTip("支持正负数和小数；0 表示忽略该项")
+                basis_targets.addWidget(entry, group_index + 2, column)
+                entries.append(entry)
+            self.hatch_basis_group_checks.append(check)
+            self.hatch_basis_group_entries.append(entries)
+        content_layout.addWidget(basis_box)
+        settings_scroll = QScrollArea()
+        settings_scroll.setWidgetResizable(True)
+        settings_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        settings_scroll.setWidget(content)
+        layout.addWidget(settings_scroll, 1)
+        self.hatch_status_label = self._muted("尚未开始 · 原背包宠物会移入仓库")
+        self.hatch_status_label.setWordWrap(True)
+        layout.addWidget(self.hatch_status_label)
+        self.hatch_progress = QProgressBar()
+        self.hatch_progress.setRange(0, 6)
+        self.hatch_progress.setValue(0)
+        self.hatch_progress.setFormat("%v / %m · %p%")
+        layout.addWidget(self.hatch_progress)
+        self._render_hatch_target_fields()
 
+    def _build_hatch_result_tab(self) -> None:
+        layout = QVBoxLayout(self.hatch_result_tab)
+        layout.setContentsMargins(10, 12, 10, 10)
+        layout.setSpacing(8)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         content = QWidget()
-        cards = QGridLayout(content)
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        cards = QGridLayout()
         cards.setContentsMargins(0, 0, 0, 0)
         cards.setHorizontalSpacing(8)
         cards.setVerticalSpacing(10)
@@ -1376,8 +1441,7 @@ class PetRespecApp(QMainWindow):
             for column, level in enumerate((1, 13)):
                 card = QGroupBox(f"宠物 {index + 1}  {level}级")
                 card.setObjectName("hatchResultCard")
-                card.setMinimumHeight(172)
-                card.setMaximumHeight(188)
+                card.setMinimumHeight(208)
                 card.setStyleSheet(self._hatch_result_card_style(level))
                 box = QVBoxLayout(card)
                 box.setContentsMargins(10, 10, 10, 9)
@@ -1394,17 +1458,16 @@ class PetRespecApp(QMainWindow):
             self.hatch_result_cards.append(tuple(pair))
         for column in range(6):
             cards.setColumnStretch(column, 1)
+        content_layout.addLayout(cards)
+        self.hatch_prediction_box = QGroupBox("达标宠物基数")
+        prediction_layout = QVBoxLayout(self.hatch_prediction_box)
+        self.hatch_basis_label = self._muted()
+        self.hatch_basis_label.setWordWrap(True)
+        prediction_layout.addWidget(self.hatch_basis_label)
+        self.hatch_prediction_box.hide()
+        content_layout.addWidget(self.hatch_prediction_box)
         scroll.setWidget(content)
         layout.addWidget(scroll, 1)
-        self.hatch_status_label = self._muted("尚未开始 · 原背包宠物会移入仓库")
-        self.hatch_status_label.setWordWrap(True)
-        layout.addWidget(self.hatch_status_label)
-        self.hatch_progress = QProgressBar()
-        self.hatch_progress.setRange(0, 6)
-        self.hatch_progress.setValue(0)
-        self.hatch_progress.setFormat("%v / %m · %p%")
-        layout.addWidget(self.hatch_progress)
-        self._render_hatch_target_fields()
 
     def _save_pushplus_token(self) -> None:
         self.pushplus_token = self.pushplus_token_entry.text().strip()
@@ -2137,6 +2200,7 @@ class PetRespecApp(QMainWindow):
         )
 
     def _render_hatch_progress(self, progress: HatchProgress) -> None:
+        self.hatch_latest_progress = progress
         self.hatch_progress.setValue(progress.completed)
         self.hatch_status_label.setText(f"已开 {progress.opened} 个 · {progress.message}")
         self._set_status(progress.message)
@@ -2162,6 +2226,44 @@ class PetRespecApp(QMainWindow):
                 labels[column].setText(
                     self._format_hatch_pet_detail(pet, reached)
                 )
+
+    def _clear_hatch_prediction(self) -> None:
+        self.hatch_prediction_box.hide()
+        self.hatch_basis_label.clear()
+
+    def _render_hatch_prediction(self, reached_ids: tuple[int, ...]) -> None:
+        self._clear_hatch_prediction()
+        self.hatch_prediction_box.show()
+        try:
+            progress = self.hatch_latest_progress
+            if progress is None:
+                raise ValueError("缺少本次开蛋的宠物数据")
+            pets = (
+                progress.level_thirteen
+                if progress.comparison_level == 13
+                else progress.level_one
+            )
+            pet = next(
+                (pet for pet in pets if int(pet["pet_id"]) in reached_ids), None
+            )
+            if pet is None:
+                raise ValueError("本次开蛋数据中没有保留的达标宠物")
+            prediction = progress.kept_prediction
+            if prediction is None:
+                species = self.backend.pet_type_name(int(pet["type_id"]))
+                server = "active" if self.backend.server >= 11 else "normal"
+                basis = find_pet_basis(species, server)
+                points = default_prediction_points(pet, int(pet["attr_point_applied"]))
+                prediction = predict_pet(pet, basis, points, int(pet["grow_value"]))
+        except (KeyError, LookupError, OSError, TypeError, ValueError) as exc:
+            self.hatch_basis_label.setText(f"暂时无法预测：{exc}")
+            return
+        candidate = prediction.candidates[0]
+        base_text = " / ".join(
+            f"{value:g}（{wave:+g}）"
+            for value, wave in zip(candidate.base, candidate.base_wave)
+        )
+        self.hatch_basis_label.setText(f"0转基数（体/力/耐/敏/智）：{base_text}")
 
     def _render_hatch_target_fields(self) -> None:
         if not hasattr(self, "hatch_field_labels"):
@@ -2248,8 +2350,15 @@ class PetRespecApp(QMainWindow):
                 auto_books=self.auto_hatch_books.isChecked(),
                 mode="base" if self.hatch_base_mode.isChecked() else "derived",
                 auto_upgrade=self.auto_hatch_upgrade.isChecked(),
+                compare_basis=self.hatch_compare_basis.isChecked(),
+                basis_target_slots=self._read_hatch_basis_targets(),
             )
             config.validate()
+            basis = None
+            if config.basis_target_groups:
+                egg_name = next(name for egg_id, name in self.pet_egg_items if egg_id == config.item_id)
+                server = "active" if self.backend.server >= 11 else "normal"
+                basis = find_pet_basis(egg_species_name(egg_name), server)
             egg_quantities = dict(
                 self.misc_item_quantities.get(
                     config.item_id, {"bag": 0, "store": 0}
@@ -2263,10 +2372,11 @@ class PetRespecApp(QMainWindow):
                     f"精灵蛋数量不足：需要{config.count}，当前合计"
                     f"{available_eggs}；请刷新后重试"
                 )
-        except ValueError as exc:
+        except (LookupError, OSError, ValueError) as exc:
             self._show_error("输入有误", exc)
             return
         self.stop_event.clear()
+        self._clear_hatch_prediction()
         self.hatch_progress.setRange(0, config.count)
         self._render_hatch_progress(HatchProgress(0, "正在准备开蛋"))
         self._set_busy("hatch", "正在准备开蛋")
@@ -2277,7 +2387,7 @@ class PetRespecApp(QMainWindow):
         def work() -> None:
             result = error = state = refresh_error = None
             runner = HatchRunner(
-                self.backend, starting_experience, egg_quantities
+                self.backend, starting_experience, egg_quantities, basis=basis
             )
             try:
                 result = runner.run(
@@ -2319,6 +2429,20 @@ class PetRespecApp(QMainWindow):
             )
 
         self._run_worker(work)
+
+    def _read_hatch_basis_targets(self) -> tuple[tuple[float, ...] | None, ...]:
+        if not self.hatch_compare_basis.isChecked():
+            return ()
+        slots = []
+        for check, entries in zip(self.hatch_basis_group_checks, self.hatch_basis_group_entries):
+            if not check.isChecked():
+                slots.append(None)
+                continue
+            try:
+                slots.append(tuple(float(entry.text().strip()) for entry in entries))
+            except ValueError as exc:
+                raise ValueError("基数变化量必须是有效数值，支持正负数和小数") from exc
+        return tuple(slots)
 
     def _stop_hatching(self) -> None:
         if self.busy_action == "hatch":
@@ -2764,12 +2888,19 @@ class PetRespecApp(QMainWindow):
         self.prediction_base_label.setText(f"{match_label}：{prediction.candidate_count} 套（已按网页权重排序）")
         self.prediction_fit_label.setText(f"{prediction.note}；结果已缓存，点击重新计算可更新")
         self._clear_prediction_candidates()
+        self._populate_prediction_candidates(self.prediction_content_layout, prediction)
+
+    def _populate_prediction_candidates(
+        self, layout: QVBoxLayout, prediction: PetPrediction
+    ) -> None:
         scenario_names = ("0转1级", "0转99级", "10转99级")
         for index, candidate in enumerate(prediction.candidates, 1):
             section = QGroupBox(f"候选 {index}" + ("（容差）" if prediction.used_tolerance else ""))
             section_layout = QVBoxLayout(section)
             base_text = " / ".join(f"{value:g}（{wave:+g}）" for value, wave in zip(candidate.base, candidate.base_wave))
-            section_layout.addWidget(self._muted(f"0转基数（体/力/耐/敏/智）：{base_text}    权重 {candidate.paths}"))
+            base_label = self._muted(f"0转基数（体/力/耐/敏/智）：{base_text}    权重 {candidate.paths}")
+            base_label.setWordWrap(True)
+            section_layout.addWidget(base_label)
             section_layout.addWidget(self._muted("当前自由加点：" + " / ".join(str(value) for value in candidate.source_points)))
             cards = QHBoxLayout()
             for name, projected in zip(scenario_names, candidate.scenarios):
@@ -2783,7 +2914,7 @@ class PetRespecApp(QMainWindow):
                     grid.addWidget(QLabel(f"{value:,}"), row, 1)
                 cards.addWidget(card)
             section_layout.addLayout(cards)
-            self.prediction_content_layout.addWidget(section)
+            layout.addWidget(section)
 
     @staticmethod
     def _read_misc_count(variable: Any, label: str) -> int:
@@ -3190,6 +3321,12 @@ class PetRespecApp(QMainWindow):
             for entry in entries:
                 entry.setEnabled(enabled)
         self.auto_hatch_books.setEnabled(idle)
+        self.hatch_compare_basis.setEnabled(idle)
+        compare_basis = idle and self.hatch_compare_basis.isChecked()
+        for check, entries in zip(self.hatch_basis_group_checks, self.hatch_basis_group_entries):
+            check.setEnabled(compare_basis)
+            for entry in entries:
+                entry.setEnabled(compare_basis and check.isChecked())
         self.hatch_fill_targets_button.setEnabled(idle)
         self.hatch_simulator_button.setEnabled(idle)
         self.start_hatching_button.setEnabled(idle and self.connected)
@@ -3259,6 +3396,9 @@ class PetRespecApp(QMainWindow):
                 message += f"；刷新库存失败，请重新连接或刷新：{refresh_error}"
             self.hatch_status_label.setText(message)
             self._set_busy(None, message)
+            if error is None and result.reason == "target":
+                self._render_hatch_prediction(result.reached_ids)
+                self.notebook.setCurrentWidget(self.hatch_result_tab)
             if error is not None or refresh_error is not None:
                 self._show_error("开蛋任务异常", message)
             if result is not None:
@@ -3566,6 +3706,14 @@ class PetRespecApp(QMainWindow):
                 stopped_at,
                 server=self.backend.server,
                 remaining_experience=result.remaining_experience,
+                current_map=(
+                    format_map_location(
+                        self.backend.current_location,
+                        include_coordinates=False,
+                    )
+                    if result.reason == "target"
+                    else None
+                ),
             )
         )
         if result.reason == "target" and result.reached_ids:

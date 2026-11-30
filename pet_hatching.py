@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
 from typing import Callable, Mapping, Protocol
 
+from pet_prediction import PetBasis, PetPrediction, default_prediction_points, predict_pet
 from pet_respec import is_target_reached
 
 
@@ -37,10 +39,18 @@ class HatchConfig:
     auto_books: bool = False
     mode: str = "derived"
     auto_upgrade: bool = True
+    compare_basis: bool = False
+    basis_target_slots: tuple[tuple[float, ...] | None, ...] = ()
 
     @property
     def target_groups(self) -> tuple[tuple[int, ...], ...]:
         return tuple(group for group in self.target_slots if group is not None)
+
+    @property
+    def basis_target_groups(self) -> tuple[tuple[float, ...], ...]:
+        if not self.compare_basis:
+            return ()
+        return tuple(group for group in self.basis_target_slots if group is not None)
 
     def validate(self) -> None:
         if type(self.item_id) is not int or self.item_id <= 0:
@@ -62,6 +72,13 @@ class HatchConfig:
                 raise ValueError(f"候选 {index} 的期望数值必须是非负整数")
             if not any(group):
                 raise ValueError(f"候选 {index} 至少填写一个大于 0 的期望数值")
+        if len(self.basis_target_slots) > 3:
+            raise ValueError("最多只能启用三组基数候选条件")
+        for index, group in enumerate(self.basis_target_groups, 1):
+            if len(group) != 5:
+                raise ValueError(f"基数候选 {index} 必须包含五项变化量")
+            if any(type(value) not in (int, float) or not isfinite(value) for value in group):
+                raise ValueError(f"基数候选 {index} 的变化量必须是有限数值")
 
 
 def is_hatch_target_reached(
@@ -75,6 +92,18 @@ def is_hatch_target_reached(
     return False
 
 
+def is_basis_target_reached(
+    changes: tuple[float, ...], groups: tuple[tuple[float, ...], ...]
+) -> bool:
+    return any(
+        all(
+            target == 0 or (change <= target if index in (2, 4) else change >= target)
+            for index, (change, target) in enumerate(zip(changes, group))
+        )
+        for group in groups
+    )
+
+
 @dataclass(frozen=True)
 class HatchProgress:
     opened: int
@@ -84,6 +113,7 @@ class HatchProgress:
     reached_ids: tuple[int, ...] = ()
     completed: int = 0
     comparison_level: int = 13
+    kept_prediction: PetPrediction | None = None
 
 
 @dataclass(frozen=True)
@@ -122,8 +152,11 @@ class HatchRunner:
         backend: HatchBackend,
         remaining_experience: int | None = None,
         egg_quantities: Mapping[str, int] | None = None,
+        *,
+        basis: PetBasis | None = None,
     ) -> None:
         self.backend = backend
+        self.basis = basis
         self.remaining_experience = remaining_experience
         quantities = egg_quantities or {}
         self.remaining_bag_eggs = quantities.get("bag", 0)
@@ -152,11 +185,14 @@ class HatchRunner:
         on_progress: Callable[[HatchProgress], None],
     ) -> HatchResult:
         config.validate()
+        if config.basis_target_groups and self.basis is None:
+            raise ValueError("启用基数比较时必须提供对应宠物和服务器的原始基数")
         self._validate_egg_inventory(config.count)
         opened = completed = 0
         one: tuple[Mapping[str, object], ...] = ()
         thirteen: tuple[Mapping[str, object], ...] = ()
         comparison_level = 13 if config.auto_upgrade else 1
+        kept_prediction: PetPrediction | None = None
 
         def report(message: str, reached: tuple[int, ...] = ()) -> None:
             on_progress(
@@ -168,6 +204,7 @@ class HatchRunner:
                     reached,
                     completed,
                     comparison_level,
+                    kept_prediction,
                 )
             )
 
@@ -233,16 +270,12 @@ class HatchRunner:
                 report(f"已读取{batch_size}只宠物的13级数据")
             else:
                 report(f"正在比较{batch_size}只宠物的1级数据")
-            reached = tuple(
-                int(pet["pet_id"]) for pet in comparison_pets
-                if is_hatch_target_reached(pet, config)
+            kept, kept_prediction = self._find_target(
+                comparison_pets, config, should_stop, report
             )
-            if reached:
-                kept = next(
-                    pet
-                    for pet in comparison_pets
-                    if int(pet["pet_id"]) == reached[0]
-                )
+            if should_stop():
+                return self._result("stopped", opened)
+            if kept is not None:
                 kept_id = int(kept["pet_id"])
                 remaining = tuple(
                     pet
@@ -316,6 +349,33 @@ class HatchRunner:
             else:
                 report(f"本批{pair_count}次碰蛋已完成")
         return self._result("limit", opened)
+
+    def _find_target(
+        self,
+        pets: tuple[Mapping[str, object], ...],
+        config: HatchConfig,
+        should_stop: Callable[[], bool],
+        report: Callable[[str], None],
+    ) -> tuple[Mapping[str, object] | None, PetPrediction | None]:
+        groups = config.basis_target_groups
+        for pet in pets:
+            if should_stop():
+                return None, None
+            if not is_hatch_target_reached(pet, config):
+                continue
+            if not groups:
+                return pet, None
+            assert self.basis is not None
+            report(f"{pet['nick']}属性达标，正在比较基数变化量")
+            try:
+                points = default_prediction_points(pet, int(pet["attr_point_applied"]))
+                prediction = predict_pet(pet, self.basis, points, int(pet["grow_value"]))
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(f"{pet['nick']}基数预测失败，已停止并保留当前宠物：{exc}") from exc
+            if is_basis_target_reached(prediction.candidates[0].base_wave, groups):
+                return pet, prediction
+            report(f"{pet['nick']}基数变化量未达标，继续筛选本批宠物")
+        return None, None
 
     def _validate_egg_inventory(self, required: int) -> None:
         quantities = (self.remaining_bag_eggs, self.remaining_store_eggs)
