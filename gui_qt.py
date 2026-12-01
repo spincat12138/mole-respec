@@ -1376,7 +1376,7 @@ class PetRespecApp(QMainWindow):
         basis_targets.setColumnMinimumWidth(0, 64)
         for column in range(1, 6):
             basis_targets.setColumnStretch(column, 1)
-        basis_note = self._muted("0 忽略，三组选其一或不选；多解按权重最高候选比较")
+        basis_note = self._muted("0 忽略，与上方同编号属性候选配对；多解按权重最高候选比较")
         basis_note.setWordWrap(True)
         basis_targets.addWidget(basis_note, 0, 0, 1, 6)
         for column, (_key, label) in enumerate(BASE_FIELDS, 1):
@@ -3323,10 +3323,19 @@ class PetRespecApp(QMainWindow):
         self.auto_hatch_books.setEnabled(idle)
         self.hatch_compare_basis.setEnabled(idle)
         compare_basis = idle and self.hatch_compare_basis.isChecked()
-        for check, entries in zip(self.hatch_basis_group_checks, self.hatch_basis_group_entries):
-            check.setEnabled(compare_basis)
+        for target_check, check, entries in zip(
+            self.hatch_target_group_checks,
+            self.hatch_basis_group_checks,
+            self.hatch_basis_group_entries,
+        ):
+            if not target_check.isChecked() and check.isChecked():
+                check.blockSignals(True)
+                check.setChecked(False)
+                check.blockSignals(False)
+            enabled = compare_basis and target_check.isChecked()
+            check.setEnabled(enabled)
             for entry in entries:
-                entry.setEnabled(compare_basis and check.isChecked())
+                entry.setEnabled(enabled and check.isChecked())
         self.hatch_fill_targets_button.setEnabled(idle)
         self.hatch_simulator_button.setEnabled(idle)
         self.start_hatching_button.setEnabled(idle and self.connected)

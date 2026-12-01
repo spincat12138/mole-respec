@@ -74,22 +74,30 @@ class HatchConfig:
                 raise ValueError(f"候选 {index} 至少填写一个大于 0 的期望数值")
         if len(self.basis_target_slots) > 3:
             raise ValueError("最多只能启用三组基数候选条件")
-        for index, group in enumerate(self.basis_target_groups, 1):
+        for index, group in enumerate(self.basis_target_slots if self.compare_basis else (), 1):
+            if group is None:
+                continue
+            if index > len(self.target_slots) or self.target_slots[index - 1] is None:
+                raise ValueError(f"基数候选 {index} 必须先启用对应的属性候选 {index}")
             if len(group) != 5:
                 raise ValueError(f"基数候选 {index} 必须包含五项变化量")
             if any(type(value) not in (int, float) or not isfinite(value) for value in group):
                 raise ValueError(f"基数候选 {index} 的变化量必须是有限数值")
 
 
-def is_hatch_target_reached(
+def matching_hatch_target_indices(
     pet: Mapping[str, object], config: HatchConfig
-) -> bool:
-    for growth_target, *targets in config.target_groups:
+) -> tuple[int, ...]:
+    matched = []
+    for index, group in enumerate(config.target_slots):
+        if group is None:
+            continue
+        growth_target, *targets = group
         if growth_target and int(pet["grow_value"]) < growth_target:
             continue
         if is_target_reached(pet, 3, config.mode, tuple(targets)):
-            return True
-    return False
+            matched.append(index)
+    return tuple(matched)
 
 
 def is_basis_target_reached(
@@ -357,13 +365,20 @@ class HatchRunner:
         should_stop: Callable[[], bool],
         report: Callable[[str], None],
     ) -> tuple[Mapping[str, object] | None, PetPrediction | None]:
-        groups = config.basis_target_groups
         for pet in pets:
             if should_stop():
                 return None, None
-            if not is_hatch_target_reached(pet, config):
+            matched = matching_hatch_target_indices(pet, config)
+            if not matched:
                 continue
-            if not groups:
+            if not config.compare_basis:
+                return pet, None
+            groups = tuple(
+                config.basis_target_slots[index]
+                if index < len(config.basis_target_slots) else None
+                for index in matched
+            )
+            if any(group is None for group in groups):
                 return pet, None
             assert self.basis is not None
             report(f"{pet['nick']}属性达标，正在比较基数变化量")

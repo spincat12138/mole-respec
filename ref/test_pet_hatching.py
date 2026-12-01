@@ -12,7 +12,7 @@ from pet_hatching import (
     egg_species_name,
     is_basis_target_reached,
 )
-from pet_prediction import find_pet_basis, round_display, scenario
+from pet_prediction import find_pet_basis, predict_pet, round_display, scenario
 from pet_respec import BASE_FIELDS, DERIVED_FIELDS
 from protocol_backend import ProtocolBackend
 
@@ -502,12 +502,27 @@ class BasisHatchFake(HatchFake):
 
 
 class BasisComparisonTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.predictions = {}
+
     def setUp(self):
+        predictor = mock.patch("pet_hatching.predict_pet", side_effect=self.predict_cached)
+        predictor.start()
+        self.addCleanup(predictor.stop)
         self.config = HatchConfig(
             310001, 12, ((1, 0, 0, 0, 0, 0),),
             compare_basis=True,
             basis_target_slots=((1, 1, -1, 0, -1), None, None),
         )
+
+    def predict_cached(self, pet, basis, points, growth):
+        # Batch fixtures repeat identical panels; solve each once with the real predictor.
+        panel = tuple(sorted((key, value) for key, value in pet.items() if key not in ("pet_id", "nick")))
+        key = (panel, basis, tuple(points), growth)
+        if key not in self.predictions:
+            self.predictions[key] = predict_pet(pet, basis, points, growth)
+        return self.predictions[key]
 
     def run_hatch(self, backend, config=None, callback=lambda p: None):
         config = config or self.config
@@ -579,6 +594,7 @@ class BasisComparisonTests(unittest.TestCase):
     def test_level_one_and_third_basis_group_can_match(self):
         config = replace(
             self.config, auto_upgrade=False,
+            target_slots=(None, None, (1, 0, 0, 0, 0, 0)),
             basis_target_slots=(None, None, (0, -9, 0, 0, 0)),
         )
         backend = BasisHatchFake()
@@ -586,6 +602,73 @@ class BasisComparisonTests(unittest.TestCase):
         self.assertEqual(result.reached_ids, (1,))
         self.assertEqual(backend.bag[0]["level"], 1)
         self.assertEqual(backend.allocations, [(i, LEVEL_5_EXPERIENCE) for i in range(2, 7)])
+
+    def test_matching_second_attribute_uses_only_second_basis_group(self):
+        config = replace(
+            self.config, count=6,
+            target_slots=((999, 0, 0, 0, 0, 0), (1, 0, 0, 0, 0, 0)),
+            basis_target_slots=((0, -9, 0, 0, 0), (1, 1, -1, 0, -1)),
+        )
+        backend = BasisHatchFake()
+        result = self.run_hatch(backend, config)
+        self.assertEqual(result.reason, "limit")
+        self.assertEqual(len(backend.collisions), 3)
+        result = self.run_hatch(BasisHatchFake(passing_ids=(2,)), config)
+        self.assertEqual(result.reached_ids, (2,))
+
+    def test_matching_first_attribute_cannot_use_second_basis_group(self):
+        config = replace(
+            self.config, count=6,
+            target_slots=((1, 0, 0, 0, 0, 0), (999, 0, 0, 0, 0, 0)),
+            basis_target_slots=((1, 1, -1, 0, -1), (0, -9, 0, 0, 0)),
+        )
+        result = self.run_hatch(BasisHatchFake(), config)
+        self.assertEqual(result.reason, "limit")
+
+    def test_sparse_second_pair_preserves_its_number(self):
+        config = replace(
+            self.config, count=6,
+            target_slots=(None, (1, 0, 0, 0, 0, 0), None),
+            basis_target_slots=(None, (1, 1, -1, 0, -1), None),
+        )
+        self.assertEqual(self.run_hatch(BasisHatchFake(), config).reason, "limit")
+        self.assertEqual(self.run_hatch(BasisHatchFake(passing_ids=(3,)), config).reached_ids, (3,))
+
+    def test_multiple_attribute_matches_accept_any_complete_pair(self):
+        config = replace(
+            self.config, count=6,
+            target_slots=((1, 0, 0, 0, 0, 0), (1, 0, 0, 0, 0, 0)),
+            basis_target_slots=((9, 0, 0, 0, 0), (1, 1, -1, 0, -1)),
+        )
+        with mock.patch("pet_hatching.predict_pet", wraps=predict_pet) as predict:
+            result = self.run_hatch(BasisHatchFake(passing_ids=(1,)), config)
+        self.assertEqual(result.reached_ids, (1,))
+        predict.assert_called_once()
+
+    def test_unchecked_matching_basis_bypasses_other_pairs(self):
+        configs = (
+            replace(self.config,
+                target_slots=((1, 0, 0, 0, 0, 0), (999, 0, 0, 0, 0, 0)),
+                basis_target_slots=(None, (9, 0, 0, 0, 0))),
+            replace(self.config,
+                target_slots=((1, 0, 0, 0, 0, 0), (1, 0, 0, 0, 0, 0)),
+                basis_target_slots=((9, 0, 0, 0, 0), None)),
+        )
+        for config in configs:
+            with self.subTest(config=config), mock.patch("pet_hatching.predict_pet") as predict:
+                self.assertEqual(self.run_hatch(BasisHatchFake(), config).reached_ids, (1,))
+                predict.assert_not_called()
+
+    def test_basis_without_corresponding_attribute_never_mutates(self):
+        for targets in (((1, 0, 0, 0, 0, 0),), ((1, 0, 0, 0, 0, 0), None)):
+            config = replace(self.config,
+                target_slots=targets, basis_target_slots=(None, (1, 0, 0, 0, 0)))
+            backend = BasisHatchFake()
+            with self.subTest(targets=targets), self.assertRaisesRegex(ValueError, "必须先启用对应的属性候选 2"):
+                self.run_hatch(backend, config)
+            self.assertEqual(backend.bag[0]["pet_id"], 99)
+            self.assertEqual(backend.opened, 0)
+            self.assertEqual(backend.store, [])
 
     def test_only_highest_ranked_prediction_is_used(self):
         prediction = SimpleNamespace(candidates=(
